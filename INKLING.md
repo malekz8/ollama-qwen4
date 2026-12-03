@@ -1,5 +1,7 @@
 # Inkling-2-Mini in the Ollama fork: findings (2026-11-21)
 
+> Design findings from 2026-11-21/22. For the current state (service build, settings, speed, quality), see `REPORT.md` → "Current state"; for later work, see `runs/NOTES-profile.md`, `runs/NOTES-20toks.md` and `runs/NOTES-fast.md`.
+
 Fork: `ollama-inkling/` at tag v0.40.17, branch `inkling-ssd`. Model: `~/models/Inkling-2-Mini-oQ2.5e-mtp`
 (mlx-community, made by oMLX v0.8.1 "oQ", all files sha256-checked against the Hub).
 
