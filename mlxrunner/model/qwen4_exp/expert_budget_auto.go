@@ -18,10 +18,12 @@ const (
 	defaultAutoBudgetMinMB = 2000
 	defaultAutoBudgetMaxMB = 5000
 	// What the model needs besides the slots: resident non-expert weights
-	// (attention, shared experts, router, MTP head, embeddings: ~1.5 GB for
-	// the 35B-A3B 4-bit export), KV and recurrent state and scratch, and a
-	// margin for the rest of the system. The MLX buffer cache is counted apart.
-	autoBudgetFixedBytes  = 2_500_000_000
+	// (attention, shared experts, routers, embeddings and head: 3.0 GB in the
+	// qwen4:35b-a3b-q4 manifest, plus the 8-bit MTP head with its experts:
+	// 0.96 GB), KV and recurrent state and scratch, and a margin for the
+	// rest of the system. The Engram tables are host-mapped and not counted;
+	// the MLX buffer cache is counted apart.
+	autoBudgetFixedBytes  = 4_500_000_000
 	autoBudgetMarginBytes = 2_000_000_000
 )
 
