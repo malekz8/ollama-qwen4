@@ -464,6 +464,11 @@ func (s *batchScheduler) finish(slot *batchSlot, err error) {
 		req.responses = append(req.responses, req.output.finish())
 	}
 	slog.Debug("MLX batch request finished", "slot", slot.id, "memory", mlx.Memory{})
+	// Per-request counters of models that keep them (the Qwen 4 SSD expert
+	// cache).
+	if l, ok := s.r.Model.(interface{ LogRequestStats() }); ok {
+		l.LogRequestStats()
+	}
 }
 
 func (s *batchScheduler) step() bool {

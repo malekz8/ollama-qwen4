@@ -256,6 +256,11 @@ func (r *Runner) Close() {
 	}
 	r.weights.Close()
 	r.weights = nil
+	// Models with resources outside MLX (the Qwen 4 SSD expert cache's
+	// blob readers) release them last.
+	if c, ok := r.Model.(interface{ Close() }); ok {
+		c.Close()
+	}
 }
 
 // newDraftCaches returns nil when the model ships no draft.

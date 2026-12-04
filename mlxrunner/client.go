@@ -31,6 +31,7 @@ import (
 	"github.com/ollama/ollama/ml"
 	"github.com/ollama/ollama/mlx"
 	"github.com/ollama/ollama/mlxrunner/model/inkling2"
+	"github.com/ollama/ollama/mlxrunner/model/qwen4_exp"
 	"github.com/ollama/ollama/types/model"
 )
 
@@ -80,6 +81,10 @@ func NewClient(modelName string, softContextLength int, numCtxAuto bool) (*Clien
 	// Inkling oQ checkpoints with the SSD expert cache keep most expert banks
 	// on disk; count what they hold in memory instead.
 	if resident, ok := inkling2.ResidentBytes(modelManifest); ok {
+		tensorBytes = resident
+	} else if resident, ok := qwen4_exp.ResidentBytes(modelManifest); ok {
+		// Qwen 4 with the SSD expert cache: the routed banks stay on disk and
+		// the Engram tables are host-mapped.
 		tensorBytes = resident
 	}
 	c.memory.Store(uint64(tensorBytes))
