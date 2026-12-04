@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"io"
 	"math"
+	"os"
+	"path/filepath"
 	"slices"
 	"testing"
 
@@ -208,4 +210,20 @@ func TestPerHeadAffinePLELookup(t *testing.T) {
 			t.Fatalf("host lookup differs from resident embedding")
 		}
 	})
+}
+
+// TestParseUnslothConfig parses the real export's config.json when it is on disk.
+func TestParseUnslothConfig(t *testing.T) {
+	home, _ := os.UserHomeDir()
+	data, err := os.ReadFile(filepath.Join(home, "models", "Qwen4-35B-A3B-MLX-4bit", "config.json"))
+	if err != nil {
+		t.Skip("unsloth config not present:", err)
+	}
+	cfg, err := parseConfig(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.NumHiddenLayers != 40 || cfg.HiddenSize != 2048 || cfg.MTPNumHiddenLayers != 1 {
+		t.Fatalf("unexpected config: layers=%d hidden=%d mtp=%d", cfg.NumHiddenLayers, cfg.HiddenSize, cfg.MTPNumHiddenLayers)
+	}
 }

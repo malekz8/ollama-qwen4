@@ -113,7 +113,8 @@ func parseConfig(data []byte) (Config, error) {
 }
 
 func (cfg *Config) validate() error {
-	if cfg.ModelType != "qwen4_exp_text" {
+	// qwen4_moe_text: the unsloth mlx-lm export of Qwen4-35B-A3B (same architecture).
+	if cfg.ModelType != "qwen4_exp_text" && cfg.ModelType != "qwen4_moe_text" {
 		return fmt.Errorf("unsupported model_type %q", cfg.ModelType)
 	}
 	if cfg.HiddenSize <= 0 || cfg.NumHiddenLayers <= 0 {
