@@ -55,8 +55,8 @@ const (
 	prefetchRouter
 	// prefetchTau: each row's predicted top-k, normalized as the router
 	// normalizes them; only the experts whose predicted weight passes the
-	// target visit's fetch rule are read (threshold mode: tau; exact mode:
-	// all).
+	// target visit's fetch rule are read (threshold mode: tau, and the
+	// draft-row tau for a verify forward's draft rows; exact mode: all).
 	// At most N per row, by weight.
 	prefetchTau
 )
@@ -446,13 +446,4 @@ func (p *prefetcher) settleAll() {
 		}
 		p.predicted[l] = false
 	}
-}
-
-// fetchTau is the weight a missing expert of a visit's row must reach to
-// be read (0: every one).
-func (c *expertCache) fetchTau(row int) float64 {
-	if c.cfg.Mode != expertModeThreshold {
-		return 0
-	}
-	return c.cfg.Tau
 }

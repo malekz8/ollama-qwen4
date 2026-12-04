@@ -504,7 +504,7 @@ func (r *Runner) acceptDrafts(rounds []draftRound) []draftOutcome {
 		constrained                              bool
 	}
 	verified := make([]verification, len(rounds))
-	// A model with an approximate verify path (the Inkling SSD expert cache's
+	// A model with an approximate verify path (the Inkling and Qwen 4 SSD expert caches'
 	// draft-row policy) marks rows it computed too roughly to accept from; one
 	// sequence per verify forward only.
 	rowAware, _ := r.Model.(verifyRowReporter)

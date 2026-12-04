@@ -102,13 +102,16 @@ type expertCacheConfig struct {
 	// Prefetch is the router look-ahead (expert_prefetch.go,
 	// OLLAMA_QWEN4_PREFETCH, OLLAMA_QWEN4_PREFETCH_N); needs DirectSlots.
 	Prefetch prefetchConfig
+	// DraftRows is the threshold mode's speculative verify policy
+	// (expert_draft_rows.go, OLLAMA_QWEN4_DRAFT_TAU/ROUGH/SHARE).
+	DraftRows draftRowPolicy
 }
 
 func defaultExpertCacheConfig() expertCacheConfig {
 	return expertCacheConfig{
 		Tau: defaultExpertTau, Readers: 8, ReadChunkKB: 1024, MLXCacheMB: defaultMLXCacheMB,
 		DirectSlots: true, Overlap: true, SkipDropped: true,
-		Prefetch: defaultPrefetchConfig(),
+		Prefetch: defaultPrefetchConfig(), DraftRows: defaultDraftRowPolicy,
 	}
 }
 
@@ -176,6 +179,9 @@ func loadExpertCacheConfig() (cfg expertCacheConfig, enabled bool, err error) {
 		}
 	}
 	if cfg.Prefetch, err = prefetchConfigFromEnv(); err != nil {
+		return cfg, false, err
+	}
+	if cfg.DraftRows, err = draftRowPolicyFromEnv(); err != nil {
 		return cfg, false, err
 	}
 	return cfg, cfg.Mode != expertModeResident, nil

@@ -172,7 +172,8 @@ type expertCache struct {
 	scope   *mlx.Scope
 	model   *Model
 
-	pf *prefetcher // router look-ahead (expert_prefetch.go)
+	pf     *prefetcher // router look-ahead (expert_prefetch.go)
+	verify verifyState // speculative verify bookkeeping (expert_draft_rows.go)
 
 	clock    uint64
 	forwards uint64
@@ -294,7 +295,7 @@ func (c *expertCache) attach(m *Model) error {
 		"budget_mb", float64(c.cfg.BudgetBytes)/1e6, "auto_budget", c.cfg.AutoBudget.on, "tau", c.cfg.Tau,
 		"renorm", c.cfg.Renorm, "readers", c.cfg.Readers, "read_chunk_kb", c.cfg.ReadChunkKB,
 		"direct_slots", c.cfg.DirectSlots, "overlap", c.cfg.Overlap, "skip_dropped", c.cfg.SkipDropped,
-		"prefetch", c.cfg.Prefetch.String())
+		"prefetch", c.cfg.Prefetch.String(), "draft_rows", c.cfg.DraftRows.String())
 	return nil
 }
 
@@ -302,6 +303,7 @@ func (c *expertCache) attach(m *Model) error {
 // token rows. Prefetch reads a stopped forward left are settled.
 func (c *expertCache) beginForward(seqs, rows int) {
 	c.pf.settleAll()
+	c.verify.beginForward(c.cfg.DraftRows, c.cfg.Mode, seqs, rows)
 	c.forwards++
 	if c.forwards%256 == 0 {
 		slog.Debug("Qwen expert cache", "stats", c.Stats())

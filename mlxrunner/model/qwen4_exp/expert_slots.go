@@ -128,6 +128,16 @@ func (s *expertSlots) forward(m *sparseMoE, xFlat, indices, scores *mlx.Array, c
 	var droppedMass float64
 	threshold := c.cfg.Mode == expertModeThreshold
 	tau := c.cfg.Tau
+	// A verify forward's draft rows reuse what earlier rows read
+	// (expert_draft_rows.go).
+	verify := threshold && c.verify.on && len(c.verify.extra) == rows
+	var loaded, used map[int32]bool
+	var base []bool
+	if verify {
+		c.verify.visits++
+		loaded, used = map[int32]bool{}, map[int32]bool{}
+		base = make([]bool, k)
+	}
 	for row := range rows {
 		var sum float64
 		for j := range k {
@@ -142,8 +152,19 @@ func (s *expertSlots) forward(m *sparseMoE, xFlat, indices, scores *mlx.Array, c
 			norm[j] = float64(w[p]) / max(sum, 1e-30)
 			keep[p] = !threshold || resident[p] || tau <= 0 || (tau < 1 && norm[j] >= tau)
 		}
+		if verify && row > 0 {
+			r := keep[row*k : (row+1)*k]
+			copy(base, r)
+			c.verify.extra[row] += draftKeep(c.cfg.DraftRows, ids[row*k:(row+1)*k], norm, resident[row*k:(row+1)*k], base, loaded, used, r)
+		}
 		for j := range k {
 			p := row*k + j
+			if verify && keep[p] {
+				used[ids[p]] = true
+				if !resident[p] {
+					loaded[ids[p]] = true
+				}
+			}
 			if !resident[p] {
 				misses++
 			}

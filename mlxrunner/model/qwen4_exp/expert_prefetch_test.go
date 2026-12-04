@@ -35,8 +35,9 @@ func TestPrefetchRank(t *testing.T) {
 	}
 	rank := func(mode expertMode, predictor prefetchPredictor, n int, verify bool) ([]int, []bool) {
 		cfg := defaultExpertCacheConfig()
-		cfg.Mode, cfg.Tau = mode, 0.25
+		cfg.Mode, cfg.Tau, cfg.DraftRows.Tau = mode, 0.25, 0.7
 		c := &expertCache{cfg: cfg, experts: 6, topK: 3}
+		c.verify.on = verify
 		p := newPrefetcher(c, prefetchConfig{Predictor: predictor, N: n, MaxRows: 8}, 2)
 		return p.rank(probs, 2, 1)
 	}
@@ -50,6 +51,7 @@ func TestPrefetchRank(t *testing.T) {
 	}{
 		{"threshold", expertModeThreshold, prefetchTau, 3, false, []int{3, 0, 1}},
 		{"threshold N 1", expertModeThreshold, prefetchTau, 1, false, []int{3, 0}},
+		{"threshold verify draft row", expertModeThreshold, prefetchTau, 3, true, []int{0, 1}},
 		{"exact", expertModeExact, prefetchTau, 3, false, []int{3, 0, 1, 4, 2, 5}},
 		{"router", expertModeThreshold, prefetchRouter, 2, false, []int{3, 0, 1, 4}},
 	} {
