@@ -15,6 +15,9 @@ import (
 
 func init() {
 	model.Register("Qwen4ExpForConditionalGeneration", NewModel)
+	// Unsloth's mlx-lm export: same network, mlx-lm tensor names (see
+	// unsloth_names.go).
+	model.Register("Qwen4MoeForConditionalGeneration", NewModel)
 }
 
 var (
@@ -86,13 +89,14 @@ func NewModel(root *model.Root) (model.Model, error) {
 		quantBits:   bits,
 		quantGroup:  group,
 		quantMode:   mode,
-		tensorQuant: root.AllTensorQuant(),
+		tensorQuant: normalizeMLXTensorQuant(root.AllTensorQuant()),
 		configData:  configData,
 		hostPLE:     hostPLE,
 	}, nil
 }
 
 func (m *Model) LoadWeights(tensors map[string]*mlx.Array) error {
+	normalizeMLXTensors(tensors)
 	linears := model.NewLinearFactory(tensors, m.quantGroup, m.quantBits, m.quantMode, m.tensorQuant)
 	var err error
 	m.EmbedTokens = model.MakeEmbeddingLayer(tensors, "model.language_model.embed_tokens", m.quantGroup, m.quantBits, m.quantMode, m.tensorQuant)

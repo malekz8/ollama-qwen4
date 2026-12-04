@@ -49,7 +49,9 @@ func (p *expertProjection) Forward(x, indices *mlx.Array, sorted bool) *mlx.Arra
 func supportsGatherQMM(mode string, bits int) bool {
 	switch mode {
 	case "affine":
-		return bits == 4 || bits == 8
+		// MLX's affine kernels cover 2-8 bits (5-bit down projections ship
+		// in mixed-precision mlx-lm exports).
+		return bits >= 2 && bits <= 8 && bits != 7
 	case "mxfp8":
 		return bits == 8
 	case "nvfp4", "mxfp4":
@@ -95,7 +97,11 @@ func (m *Model) loadSparseMoE(linears model.LinearFactory, tensors map[string]*m
 	if moe.Gate, err = requiredLinear(linears, prefix+".gate"); err != nil {
 		return nil, err
 	}
-	if moe.GateUp, err = m.loadExpertProjection(tensors, prefix+".experts.gate_up_proj"); err != nil {
+	if hasExpertBank(tensors, prefix+".experts.gate_up_proj") || !hasExpertBank(tensors, prefix+".experts.gate_proj") {
+		if moe.GateUp, err = m.loadExpertProjection(tensors, prefix+".experts.gate_up_proj"); err != nil {
+			return nil, err
+		}
+	} else if moe.GateUp, err = m.loadSplitGateUp(tensors, prefix+".experts"); err != nil {
 		return nil, err
 	}
 	if moe.Down, err = m.loadExpertProjection(tensors, prefix+".experts.down_proj"); err != nil {
@@ -169,4 +175,38 @@ func (m *sparseMoE) Forward(x *mlx.Array, cfg *Config) *mlx.Array {
 	shared := m.Shared.Forward(x)
 	shared = mlx.Mul(shared, mlx.Sigmoid(m.SharedGate.Forward(x)))
 	return mlx.Add(out, shared)
+}
+
+func hasExpertBank(tensors map[string]*mlx.Array, base string) bool {
+	return tensors[base] != nil || tensors[base+".weight"] != nil
+}
+
+// loadSplitGateUp fuses separate gate and up banks (mlx-lm exports) into the
+// [gate; up] layout Forward expects. Concatenation is along the output rows,
+// so packed words and per-group scales stay valid.
+func (m *Model) loadSplitGateUp(tensors map[string]*mlx.Array, prefix string) (*expertProjection, error) {
+	gate, err := m.loadExpertProjection(tensors, prefix+".gate_proj")
+	if err != nil {
+		return nil, err
+	}
+	up, err := m.loadExpertProjection(tensors, prefix+".up_proj")
+	if err != nil {
+		return nil, err
+	}
+	if gate.Mode != up.Mode || gate.Bits != up.Bits || gate.GroupSize != up.GroupSize ||
+		(gate.Scales == nil) != (up.Scales == nil) || (gate.Biases == nil) != (up.Biases == nil) ||
+		gate.GlobalScale != nil || up.GlobalScale != nil {
+		return nil, fmt.Errorf("%s: gate and up banks use different quantization", prefix)
+	}
+	if gate.Scales == nil {
+		// Unquantized banks were transposed to [E, in, out] at load.
+		gate.Weight = mlx.Concatenate([]*mlx.Array{gate.Weight, up.Weight}, 2)
+		return gate, nil
+	}
+	gate.Weight = mlx.Concatenate([]*mlx.Array{gate.Weight, up.Weight}, 1)
+	gate.Scales = mlx.Concatenate([]*mlx.Array{gate.Scales, up.Scales}, 1)
+	if gate.Biases != nil {
+		gate.Biases = mlx.Concatenate([]*mlx.Array{gate.Biases, up.Biases}, 1)
+	}
+	return gate, nil
 }

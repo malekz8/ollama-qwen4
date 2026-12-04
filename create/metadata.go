@@ -214,7 +214,8 @@ func isQwen35Family(s string) bool {
 
 func isQwen4Family(s string) bool {
 	s = strings.ToLower(s)
-	return strings.Contains(s, "qwen4exp") || strings.Contains(s, "qwen4_exp")
+	return strings.Contains(s, "qwen4exp") || strings.Contains(s, "qwen4_exp") ||
+		strings.Contains(s, "qwen4moe") || strings.Contains(s, "qwen4_moe")
 }
 
 func qwen35RendererNameFromTemplate(chatTemplate string) string {

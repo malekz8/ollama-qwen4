@@ -359,6 +359,8 @@ func sourceQuantType(mode string, bits int) string {
 		switch bits {
 		case 4:
 			return "int4"
+		case 5:
+			return "int5"
 		case 8:
 			return "int8"
 		}

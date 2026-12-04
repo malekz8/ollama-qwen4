@@ -19,6 +19,7 @@ var byType = map[string]params{
 	"nvfp4": {groupSize: 16, bits: 4, mode: "nvfp4"},
 	"mxfp4": {groupSize: 32, bits: 4, mode: "mxfp4"},
 	"int4":  {groupSize: 64, bits: 4, mode: "affine"},
+	"int5":  {groupSize: 64, bits: 5, mode: "affine"},
 	"mxfp8": {groupSize: 32, bits: 8, mode: "mxfp8"},
 	"int8":  {groupSize: 64, bits: 8, mode: "affine"},
 }
@@ -36,6 +37,8 @@ func Canonical(quantType string) string {
 		return "mxfp8"
 	case "INT4", "FP4", "Q4":
 		return "int4"
+	case "INT5", "Q5":
+		return "int5"
 	case "INT8", "FP8", "Q8":
 		return "int8"
 	default:
@@ -72,7 +75,9 @@ func Bits(quantType string) int {
 // packed into U32 words, so a tensor's logical last dimension is its stored
 // last dimension times this factor.
 func PackFactor(quantType string) int {
-	if b := Bits(quantType); b > 0 {
+	// Widths that do not divide 32 (5-bit affine) are bit-stream packed,
+	// so no whole number of values fits in a word.
+	if b := Bits(quantType); b > 0 && 32%b == 0 {
 		return 32 / b
 	}
 	return 0

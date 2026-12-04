@@ -42,6 +42,9 @@ func loadLinearAttention(linears model.LinearFactory, tensors map[string]*mlx.Ar
 	}
 	if convWeight.NumDims() == 3 && convWeight.Dim(1) == 1 {
 		convWeight = mlx.Reshape(convWeight, int32(convWeight.Dim(0)), int32(convWeight.Dim(2)))
+	} else if convWeight.NumDims() == 3 && convWeight.Dim(2) == 1 {
+		// mlx-lm export: [C, K, 1].
+		convWeight = mlx.Reshape(convWeight, int32(convWeight.Dim(0)), int32(convWeight.Dim(1)))
 	}
 	if convWeight.NumDims() != 2 {
 		return nil, fmt.Errorf("%s.conv1d weight must reduce to 2D, got %dD", prefix, convWeight.NumDims())

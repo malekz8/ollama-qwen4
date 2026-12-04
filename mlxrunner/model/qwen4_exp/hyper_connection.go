@@ -36,6 +36,15 @@ func loadHyperConnection(linears model.LinearFactory, tensors map[string]*mlx.Ar
 	if h.InputMixUp, err = requiredLinear(linears, prefix+".input_mix_weight_up"); err != nil {
 		return nil, err
 	}
+	if withInjection && linears.Make(prefix+".block_inject_weight") == nil &&
+		h.MixDownDim == cfg.HCLowRank+cfg.HCCount {
+		// mlx-lm export: block_inject_weight is stored as the last HCCount
+		// rows of input_mix_weight_down, i.e. already in PackedInput layout.
+		h.PackedInput = h.InputMixDown
+		h.InputMixDown = nil
+		h.MixDownDim = cfg.HCLowRank
+		return h, nil
+	}
 	if withInjection {
 		if h.BlockInject, err = requiredLinear(linears, prefix+".block_inject_weight"); err != nil {
 			return nil, err

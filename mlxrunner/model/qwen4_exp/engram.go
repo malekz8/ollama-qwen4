@@ -35,10 +35,14 @@ func (m *Model) loadPLE(linears model.LinearFactory, tensors map[string]*mlx.Arr
 	if err != nil {
 		return nil, err
 	}
-	if convWeight.NumDims() != 3 || convWeight.Dim(1) != 1 || convWeight.Dim(2) != int(m.PLEConvKernelSize) {
+	switch {
+	case convWeight.NumDims() == 3 && convWeight.Dim(1) == 1 && convWeight.Dim(2) == int(m.PLEConvKernelSize):
+		convWeight = mlx.Transpose(convWeight, 0, 2, 1)
+	case convWeight.NumDims() == 3 && convWeight.Dim(1) == int(m.PLEConvKernelSize) && convWeight.Dim(2) == 1:
+		// mlx-lm export: already in MLX [C, K, 1] layout.
+	default:
 		return nil, fmt.Errorf("%s.conv1d has shape %v, want [%d, 1, %d]", prefix, convWeight.Dims(), m.HCCount*m.HiddenSize, m.PLEConvKernelSize)
 	}
-	convWeight = mlx.Transpose(convWeight, 0, 2, 1)
 	p.Conv = nn.NewConv1d(convWeight, nil, 1, 0, m.NGramSize, m.HCCount*m.HiddenSize)
 	if p.KeyProj, err = requiredLinear(linears, prefix+".key_proj"); err != nil {
 		return nil, err
@@ -66,6 +70,19 @@ func (m *Model) loadPLE(linears model.LinearFactory, tensors map[string]*mlx.Arr
 	}
 
 	if table := m.hostPLE[prefix]; table != nil {
+		if table.affine {
+			// Per-head tables are addressed as one table through the
+			// publisher's head offsets; they must line up exactly.
+			offsets := p.HeadOffsets.AsType(mlx.DTypeInt32).Ints()
+			if len(offsets) != len(table.shards) {
+				return nil, fmt.Errorf("%s: %d head offsets for %d per-head tables", prefix, len(offsets), len(table.shards))
+			}
+			for i, offset := range offsets {
+				if int64(offset) != table.shards[i].rowStart {
+					return nil, fmt.Errorf("%s: head %d offset %d, table starts at row %d", prefix, i, offset, table.shards[i].rowStart)
+				}
+			}
+		}
 		p.hostEmbedding = table
 		p.ShardRows = table.rows
 		return p, nil

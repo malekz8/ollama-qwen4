@@ -33,6 +33,10 @@ type Inventory struct {
 	Config    sourceModelConfig
 	RawConfig json.RawMessage
 	Tensors   map[string]SourceTensor
+	// ModuleQuant holds MLX per-module quantization overrides from the
+	// config's "quantization" object (module name -> bits/group/mode), as
+	// written by mixed-precision mlx-lm exports.
+	ModuleQuant map[string]sourceQuantization
 }
 
 // Has reports whether a tensor with the given name exists in the source.
@@ -111,7 +115,32 @@ func ReadInventory(dir string) (Inventory, error) {
 		return Inventory{}, fmt.Errorf("no model weights found in %s", dir)
 	}
 
-	return Inventory{Dir: dir, Config: cfg, RawConfig: rawConfig, Tensors: tensors}, nil
+	return Inventory{Dir: dir, Config: cfg, RawConfig: rawConfig, Tensors: tensors, ModuleQuant: mlxModuleQuant(rawConfig)}, nil
+}
+
+// mlxModuleQuant extracts the per-module entries of an mlx-lm "quantization"
+// object. Scalar keys (the global bits/group_size/mode) are skipped.
+func mlxModuleQuant(raw json.RawMessage) map[string]sourceQuantization {
+	var top struct {
+		Quantization map[string]json.RawMessage `json:"quantization"`
+	}
+	if json.Unmarshal(raw, &top) != nil || len(top.Quantization) == 0 {
+		return nil
+	}
+	out := make(map[string]sourceQuantization)
+	for name, value := range top.Quantization {
+		if len(value) == 0 || value[0] != '{' {
+			continue
+		}
+		var q sourceQuantization
+		if json.Unmarshal(value, &q) == nil && q.Bits != 0 {
+			out[name] = q
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 // SafetensorsWeightFiles returns the source shards and supported sidecars for

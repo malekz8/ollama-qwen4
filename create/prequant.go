@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -324,7 +325,11 @@ func matchPrequant(name string, inv Inventory) (BlobSpec, []string, bool) {
 			}
 		}
 
-		return BlobSpec{Name: outWeight, Tensors: tensors, Metadata: prequantMetadata(inv, p.forceQuantType, p.defaultGroupSize)}, consumed, true
+		metadata := prequantMetadata(inv, p.forceQuantType, p.defaultGroupSize)
+		if p.name == "mlx" {
+			metadata = applyMLXModuleQuant(inv, base, metadata)
+		}
+		return BlobSpec{Name: outWeight, Tensors: tensors, Metadata: metadata}, consumed, true
 	}
 	return BlobSpec{}, nil, false
 }
@@ -370,4 +375,32 @@ func prequantMetadata(inv Inventory, quantType, defaultGroupSize string) map[str
 		return nil
 	}
 	return md
+}
+
+// applyMLXModuleQuant replaces the global quant metadata with a module's own
+// bits and group size when a mixed-precision mlx-lm export lists one. Without
+// it, an 8-bit/group-64 tensor in a 4-bit export is indistinguishable by shape
+// from a 4-bit/group-128 tensor.
+func applyMLXModuleQuant(inv Inventory, base string, metadata map[string]string) map[string]string {
+	q, ok := inv.ModuleQuant[base]
+	if !ok {
+		return metadata
+	}
+	mode := q.Mode
+	if mode == "" {
+		mode = "affine"
+	}
+	quantType := sourceQuantType(mode, q.Bits)
+	if quantType == "" {
+		return metadata
+	}
+	out := make(map[string]string, len(metadata)+2)
+	for k, v := range metadata {
+		out[k] = v
+	}
+	out["quant_type"] = quantType
+	if q.GroupSize > 0 {
+		out["group_size"] = strconv.Itoa(q.GroupSize)
+	}
+	return out
 }

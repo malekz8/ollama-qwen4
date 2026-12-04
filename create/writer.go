@@ -5,7 +5,11 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log/slog"
+	"os"
 	"path/filepath"
+	"slices"
+	"sort"
 
 	"github.com/ollama/ollama/fs/safetensors"
 	"github.com/ollama/ollama/manifest"
@@ -54,6 +58,16 @@ func WriteBlobs(ctx context.Context, specs []BlobSpec, modelDir string, store Bl
 	src := newSourceFiles(modelDir)
 	defer src.close()
 
+	// OLLAMA_CREATE_CONSUME_SOURCES=1 deletes each source weight file as soon
+	// as every blob that reads it has been stored, so an import needs only
+	// one shard of headroom instead of a second copy of the whole model.
+	// Blobs are content-addressed: a stored blob's digest covers its bytes.
+	consume := os.Getenv("OLLAMA_CREATE_CONSUME_SOURCES") == "1"
+	var refs map[string]int
+	if consume {
+		specs, refs = orderSpecsBySourceFile(specs)
+	}
+
 	layers := make([]LayerInfo, 0, len(specs))
 	for _, spec := range specs {
 		if err := checkContext(ctx); err != nil {
@@ -64,8 +78,58 @@ func WriteBlobs(ctx context.Context, specs []BlobSpec, modelDir string, store Bl
 			return nil, err
 		}
 		layers = append(layers, layer)
+		if consume {
+			for _, file := range specSourceFiles(spec) {
+				refs[file]--
+				if refs[file] == 0 {
+					src.closeFile(file)
+					if err := os.Remove(filepath.Join(modelDir, file)); err != nil {
+						return nil, fmt.Errorf("consume source %s: %w", file, err)
+					}
+					slog.Info("consumed source file", "file", file)
+				}
+			}
+		}
 	}
 	return layers, nil
+}
+
+func specSourceFiles(spec BlobSpec) []string {
+	var files []string
+	for _, ts := range spec.Tensors {
+		for _, s := range ts.Sources {
+			if !slices.Contains(files, s.File) {
+				files = append(files, s.File)
+			}
+		}
+	}
+	return files
+}
+
+// orderSpecsBySourceFile stably orders blobs by the last source file (in name
+// order) they read, so each file's readers finish before the next file's, and
+// counts the blobs reading each file.
+func orderSpecsBySourceFile(specs []BlobSpec) ([]BlobSpec, map[string]int) {
+	refs := make(map[string]int)
+	key := make([]string, len(specs))
+	for i, spec := range specs {
+		for _, file := range specSourceFiles(spec) {
+			refs[file]++
+			if file > key[i] {
+				key[i] = file
+			}
+		}
+	}
+	order := make([]int, len(specs))
+	for i := range order {
+		order[i] = i
+	}
+	sort.SliceStable(order, func(a, b int) bool { return key[order[a]] < key[order[b]] })
+	out := make([]BlobSpec, len(specs))
+	for i, j := range order {
+		out[i] = specs[j]
+	}
+	return out, refs
 }
 
 // writeBlob resolves each tensor's sources and produces the blob.
@@ -223,6 +287,13 @@ func (s *sourceFiles) extractor(file string) (*safetensors.TensorExtractor, erro
 	}
 	s.cache[file] = ext
 	return ext, nil
+}
+
+func (s *sourceFiles) closeFile(file string) {
+	if ext, ok := s.cache[file]; ok {
+		ext.Close()
+		delete(s.cache, file)
+	}
 }
 
 func (s *sourceFiles) close() {
