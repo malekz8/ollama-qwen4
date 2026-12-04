@@ -20,6 +20,7 @@ type expertSlots struct {
 	expertSlot []int // slot of each expert, -1 if not resident
 	lastUse    []uint64
 	resident   int
+	recency    recency // LRU order of needed experts (expert_layer_stats.go)
 
 	// marker is the last expert output built from the bank. Slot writes
 	// wait for it and then synchronize the stream: no queued or running
@@ -33,6 +34,7 @@ func newExpertSlots(c *expertCache, layer, slots int, order []int) *expertSlots 
 	s := &expertSlots{
 		cache: c, layer: layer, slots: slots,
 		slotExpert: make([]int, slots), expertSlot: make([]int, c.experts), lastUse: make([]uint64, slots),
+		recency: recency{last: make([]uint64, c.experts)},
 	}
 	for i := range s.expertSlot {
 		s.expertSlot[i] = -1
@@ -191,6 +193,7 @@ func (s *expertSlots) forward(m *sparseMoE, xFlat, indices, scores *mlx.Array, c
 	}
 	slices.Sort(need)
 	need = slices.Compact(need)
+	s.observeVisit(rows, len(ids), misses, need)
 	if c.hook != nil {
 		c.hook(expertVisit{layer: s.layer, rows: rows, ids: ids, weights: w, resident: resident, keep: keep, need: need})
 	}
@@ -568,7 +571,7 @@ func (s *expertSlots) loadWith(need []int32, overlapViews [expertParts][]byte, o
 		s.adopt(victims[i], e)
 		c.release(bufs[i])
 	}
-	c.countLoads(len(missing))
+	c.countLoads(s.layer, len(missing))
 }
 
 // slotViews returns host views of the slot banks' buffers when slot writes
@@ -624,7 +627,7 @@ func (s *expertSlots) loadDirect(missing, victims []int, views [expertParts][]by
 	c.statsMu.Lock()
 	c.stats.DirectLoads += uint64(len(missing))
 	c.statsMu.Unlock()
-	c.countLoads(len(missing))
+	c.countLoads(s.layer, len(missing))
 }
 
 // writeSlot replaces each bank array by its slice update; an array that

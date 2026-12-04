@@ -4,7 +4,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ollama/ollama/mlx"
@@ -182,6 +184,19 @@ type expertCache struct {
 	stats   ExpertCacheStats
 	// logged is the snapshot of the last LogRequestStats.
 	logged ExpertCacheStats
+	// layerStats are the per-layer counters (statsMu), loggedLayers their
+	// snapshot at the last LogRequestStats.
+	layerStats   []layerCounters
+	loggedLayers []layerCounters
+	slotsNow     []int // slots per layer (statsMu)
+
+	// baseSlots is the load-time slot plan, slotBudget its bank bytes: the
+	// uniform split's bytes, which no plan or rebalance exceeds.
+	baseSlots  []int
+	slotBudget int64
+	// boundary is set between requests; the next beginForward rebalances.
+	boundary atomic.Bool
+	rebal    rebalanceState
 
 	// hook (tests) sees every visit after its routing read.
 	hook func(expertVisit)
@@ -205,6 +220,10 @@ func newExpertCache(cfg expertCacheConfig, store *expertStore, experts, topK int
 		scope: mlx.NewScope(), buffers: map[int64]*sync.Pool{},
 	}
 	c.stats.Mode = cfg.Mode.String()
+	c.layerStats = make([]layerCounters, len(store.layers))
+	for l := range c.layerStats {
+		c.layerStats[l].Reuse = make([]uint64, experts)
+	}
 	c.pf = newPrefetcher(c, cfg.Prefetch, len(store.layers))
 	c.stats.Prefetch = cfg.Prefetch.String()
 	// Every slot fill allocates host-to-GPU buffers; without a cap the
@@ -221,16 +240,12 @@ func (c *expertCache) attach(m *Model) error {
 	if n != len(m.Layers) {
 		return fmt.Errorf("Qwen expert store has %d layers, the model %d", n, len(m.Layers))
 	}
-	perExpert := make([]int64, n)
-	weights := make([]float64, n)
-	for l := range n {
-		perExpert[l] = c.store.layers[l].bytes()
-		weights[l] = 1
-	}
-	slots, err := allocateSlots(perExpert, weights, c.cfg.BudgetBytes, c.experts, c.topK)
+	perExpert := c.perExpertBytes()
+	slots, budget, err := c.planSlots(c.cfg.SlotPlan)
 	if err != nil {
 		return err
 	}
+	c.baseSlots, c.slotBudget = slices.Clone(slots), budget
 	var hosts [expertParts][]byte
 	var total int64
 	all := 0
@@ -286,6 +301,7 @@ func (c *expertCache) attach(m *Model) error {
 		c.stats.Prefetch = c.cfg.Prefetch.String()
 	}
 	c.stats.Slots, c.stats.Experts, c.stats.SlotBytes = all, n*c.experts, total
+	c.slotsNow = slices.Clone(slots)
 	var full int64
 	for _, b := range perExpert {
 		full += b * int64(c.experts)
@@ -295,7 +311,9 @@ func (c *expertCache) attach(m *Model) error {
 		"budget_mb", float64(c.cfg.BudgetBytes)/1e6, "auto_budget", c.cfg.AutoBudget.on, "tau", c.cfg.Tau,
 		"renorm", c.cfg.Renorm, "readers", c.cfg.Readers, "read_chunk_kb", c.cfg.ReadChunkKB,
 		"direct_slots", c.cfg.DirectSlots, "overlap", c.cfg.Overlap, "skip_dropped", c.cfg.SkipDropped,
-		"prefetch", c.cfg.Prefetch.String(), "draft_rows", c.cfg.DraftRows.String())
+		"prefetch", c.cfg.Prefetch.String(), "draft_rows", c.cfg.DraftRows.String(),
+		"slot_plan", c.cfg.SlotPlan.String(), "rebalance", c.cfg.Rebalance.String(), "slot_budget_mb", float64(budget)/1e6)
+	c.rebal.reset(c)
 	return nil
 }
 
@@ -303,6 +321,9 @@ func (c *expertCache) attach(m *Model) error {
 // token rows. Prefetch reads a stopped forward left are settled.
 func (c *expertCache) beginForward(seqs, rows int) {
 	c.pf.settleAll()
+	if c.boundary.Swap(false) {
+		c.rebalance()
+	}
 	c.verify.beginForward(c.cfg.DraftRows, c.cfg.Mode, seqs, rows)
 	c.forwards++
 	if c.forwards%256 == 0 {
@@ -337,7 +358,17 @@ func (c *expertCache) logRequest() {
 	if d.Tokens == 0 && d.Routes == 0 {
 		return
 	}
-	slog.Info("Qwen expert cache request", "stats", d)
+	top, _ := c.requestLayerStats(d)
+	slog.Info("Qwen expert cache request", "stats", d, "layer_misses", top)
+	c.markBoundary()
+}
+
+// markBoundary marks a request boundary: the next forward may rebalance the
+// slots (OLLAMA_QWEN4_SLOT_REBALANCE) before it starts.
+func (c *expertCache) markBoundary() {
+	if c.cfg.Rebalance.On {
+		c.boundary.Store(true)
+	}
 }
 
 func (c *expertCache) syncDone(start time.Time) time.Time {
@@ -391,9 +422,10 @@ func (c *expertCache) countVisit(rows int) {
 	c.statsMu.Unlock()
 }
 
-func (c *expertCache) countLoads(n int) {
+func (c *expertCache) countLoads(layer, n int) {
 	c.statsMu.Lock()
 	c.stats.Loads += uint64(n)
+	c.layerStats[layer].Loads += uint64(n)
 	c.statsMu.Unlock()
 }
 

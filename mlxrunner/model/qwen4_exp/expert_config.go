@@ -105,6 +105,15 @@ type expertCacheConfig struct {
 	// DraftRows is the threshold mode's speculative verify policy
 	// (expert_draft_rows.go, OLLAMA_QWEN4_DRAFT_TAU/ROUGH/SHARE).
 	DraftRows draftRowPolicy
+	// SlotPlan shares the slots among layers (expert_plan.go,
+	// OLLAMA_QWEN4_SLOT_PLAN); uniform by default.
+	SlotPlan slotPlan
+	// Rebalance moves slots between layers at request boundaries
+	// (OLLAMA_QWEN4_SLOT_REBALANCE); off by default.
+	Rebalance rebalanceConfig
+	// LayerStatsPath receives one JSON line of per-layer counters per
+	// request (OLLAMA_QWEN4_LAYER_STATS).
+	LayerStatsPath string
 }
 
 func defaultExpertCacheConfig() expertCacheConfig {
@@ -190,6 +199,13 @@ func loadExpertCacheConfigFrom(getenv func(string) string) (cfg expertCacheConfi
 	if cfg.DraftRows, err = draftRowPolicyFrom(getenv); err != nil {
 		return cfg, false, err
 	}
+	if cfg.SlotPlan, err = parseSlotPlan(getenv(envSlotPlan), getenv); err != nil {
+		return cfg, false, err
+	}
+	if cfg.Rebalance, err = parseRebalance(getenv(envSlotRebalance)); err != nil {
+		return cfg, false, err
+	}
+	cfg.LayerStatsPath = strings.TrimSpace(getenv(envLayerStats))
 	return cfg, cfg.Mode != expertModeResident, nil
 }
 

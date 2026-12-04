@@ -460,6 +460,10 @@ func (t *TeacherForced) sweep(o TeacherForcedOptions, score stepFunc) (time.Dura
 	defer keep.Close()
 	windows := o.windows()
 	for wi, w := range windows {
+		if wi > 0 {
+			// A window is a request: the slot rebalance may move slots here.
+			t.m.experts.markBoundary()
+		}
 		states := t.m.NewCaches()
 		layers := cache.Layers(states)
 		var draftStates []cache.Cache

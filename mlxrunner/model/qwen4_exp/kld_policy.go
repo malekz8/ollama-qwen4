@@ -29,7 +29,7 @@ func (p Policy) String() string { return p.Name }
 // whole run (the RAM gate counts them).
 var policyEnv = []string{
 	envExpertMode, envExpertTau, envThresholdRenorm, envReadChunkKB, envDirectSlots, envOverlap, envSkipDropped,
-	envPrefetch, envPrefetchN, envDraftTau, envDraftRough, envDraftShare,
+	envPrefetch, envPrefetchN, envDraftTau, envDraftRough, envDraftShare, envSlotPlan, envSlotRebalance,
 }
 
 // ParsePolicy reads terms joined by '+':
@@ -46,6 +46,9 @@ var policyEnv = []string{
 //	direct:on|off              DIRECT_SLOTS
 //	chunk:KB                   READ_CHUNK_KB
 //	block:K                    verify forwards of K+1 rows (draft-row mode)
+//	plan:SPEC                  SLOT_PLAN (uniform, l0-5=2;l30-39=0.5 with ';'
+//	                           between items, auto:PATH or PATH; case kept)
+//	rebalance[:on|off|N]       SLOT_REBALANCE (moves at window boundaries)
 //	OLLAMA_QWEN4_NAME=value    any of the settings above by name
 //
 // e.g. exact, thr:0.08, thr:0.12+prefetch:off, thr:0.08+block:2+draft:0.3.
@@ -85,6 +88,10 @@ func ParsePolicy(spec string) (Policy, error) {
 	}
 	for _, raw := range strings.Split(spec, "+") {
 		raw = strings.TrimSpace(raw)
+		if len(raw) > 5 && strings.EqualFold(raw[:5], "plan:") {
+			set(envSlotPlan, raw[5:])
+			continue
+		}
 		if name, value, ok := strings.Cut(raw, "="); ok {
 			name = strings.ToUpper(strings.TrimSpace(name))
 			if !slices.Contains(policyEnv, name) {
@@ -135,6 +142,15 @@ func ParsePolicy(spec string) (Policy, error) {
 			err = one("share", envDraftShare, args)
 		case "chunk":
 			err = one("chunk", envReadChunkKB, args)
+		case "rebalance":
+			switch {
+			case len(args) == 0:
+				set(envSlotRebalance, "on")
+			case len(args) == 1:
+				set(envSlotRebalance, args[0])
+			default:
+				return p, fmt.Errorf("policy %q: want rebalance[:on|off|N]", spec)
+			}
 		case "block":
 			if len(args) != 1 {
 				return p, fmt.Errorf("policy %q: want block:K", spec)
@@ -216,7 +232,8 @@ func (m *Model) applyPolicy(p Policy, base envBaseline) error {
 
 // reconfigure switches the cache to cfg's runtime settings (mode, tau,
 // renorm, read chunks, direct slots, overlap, skip, prefetch, draft rows,
-// MLX cache cap) and resets every slot bank to its load-time contents.
+// slot plan, rebalance, MLX cache cap), resizes the banks to the plan and
+// resets every slot bank to its load-time contents.
 func (c *expertCache) reconfigure(cfg expertCacheConfig) error {
 	c.pf.settleAll()
 	cfg.BudgetBytes, cfg.AutoBudget, cfg.Readers = c.cfg.BudgetBytes, c.cfg.AutoBudget, c.cfg.Readers
@@ -228,9 +245,19 @@ func (c *expertCache) reconfigure(cfg expertCacheConfig) error {
 		slog.Warn("Qwen expert prefetch needs direct slot writes; it is off", "setting", envDirectSlots)
 		cfg.Prefetch.Predictor = prefetchOff
 	}
+	cfg.LayerStatsPath = c.cfg.LayerStatsPath
+	slots, _, err := c.planSlots(cfg.SlotPlan)
+	if err != nil {
+		return err
+	}
 	c.cfg = cfg
 	c.pf = newPrefetcher(c, cfg.Prefetch, len(c.layers))
 	c.verify = verifyState{}
+	if err := c.resizeLayers(slots); err != nil {
+		return err
+	}
+	c.baseSlots = slots
+	c.boundary.Store(false)
 	c.statsMu.Lock()
 	c.stats.Mode, c.stats.Prefetch = cfg.Mode.String(), cfg.Prefetch.String()
 	c.statsMu.Unlock()
@@ -238,8 +265,10 @@ func (c *expertCache) reconfigure(cfg expertCacheConfig) error {
 		if err := s.reset(); err != nil {
 			return err
 		}
+		s.recency.reset()
 	}
 	c.clock = 0
+	c.rebal.reset(c)
 	return nil
 }
 

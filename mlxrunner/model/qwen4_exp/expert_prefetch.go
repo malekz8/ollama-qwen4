@@ -431,6 +431,7 @@ func (p *prefetcher) settle(s *expertSlots, ids []int32) bool {
 	c.statsMu.Lock()
 	c.stats.PrefetchLate += late
 	c.stats.PrefetchLoaded += loaded
+	c.layerStats[s.layer].PrefetchLoads += loaded
 	c.stats.PrefetchUsed += used
 	c.stats.PrefetchWasted += wasted
 	c.stats.PrefetchFailed += failed
