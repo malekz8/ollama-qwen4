@@ -286,7 +286,9 @@ func maxLen(docs [][]int32) int {
 // ramGate prints the parts of the memory estimate and checks it.
 func ramGate(o options, tf *qwen4_exp.TeacherForced, ctx, block int) (gate, error) {
 	fixed, mtp := tf.FixedBytes(), tf.MTPBytes()
-	dense := max(fixed-mtp, int64(denseFloor))
+	// The floor is the measured dense weights; an embedding read from the
+	// SSD leaves them.
+	dense := max(fixed-mtp, int64(denseFloor)-tf.EmbedSSDBytes())
 	mtp = max(mtp, int64(mtpFloor))
 	g := gate{
 		fixed: dense + mtp, budget: tf.BudgetBytes(), mlxCache: tf.MLXCacheBytes(), kv: tf.KVBytes(ctx + block),

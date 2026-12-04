@@ -110,6 +110,21 @@ func (t *TeacherForced) tensorBytes() (fixed, mtp int64) {
 	return fixed, mtp
 }
 
+// EmbedSSDBytes is the token embedding's size when its rows are read from
+// the SSD (OLLAMA_QWEN4_EMBED=ssd), else 0.
+func (t *TeacherForced) EmbedSSDBytes() int64 {
+	if t.root == nil || t.m.ssdEmbed == nil {
+		return 0
+	}
+	var n int64
+	for _, layer := range t.root.Manifest.TensorLayers() {
+		if slices.Contains(t.m.ssdEmbed.names, layer.Name) {
+			n += layer.Size
+		}
+	}
+	return n
+}
+
 // BudgetBytes is the resident expert budget.
 func (t *TeacherForced) BudgetBytes() int64 { return t.m.experts.cfg.BudgetBytes }
 

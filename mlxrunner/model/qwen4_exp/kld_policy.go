@@ -29,7 +29,7 @@ func (p Policy) String() string { return p.Name }
 // whole run (the RAM gate counts them).
 var policyEnv = []string{
 	envExpertMode, envExpertTau, envThresholdRenorm, envReadChunkKB, envDirectSlots, envOverlap, envSkipDropped,
-	envPrefetch, envPrefetchN, envDraftTau, envDraftRough, envDraftShare, envSlotPlan, envSlotRebalance,
+	envPrefetch, envPrefetchN, envDraftTau, envDraftRough, envDraftShare, envSlotPlan, envSlotRebalance, envEvict,
 }
 
 // ParsePolicy reads terms joined by '+':
