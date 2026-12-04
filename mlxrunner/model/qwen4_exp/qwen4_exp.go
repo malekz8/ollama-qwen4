@@ -198,7 +198,7 @@ func (m *Model) Forward(b *batch.Batch, caches []cache.Layer) (*mlx.Array, *mlx.
 	hidden := expandStreams(embedding, m.Config)
 	tokens := b.InputIDs.Dim(0) * b.InputIDs.Dim(1)
 	if m.experts != nil {
-		m.experts.beginForward(b.InputIDs.Dim(1))
+		m.experts.beginForward(b.InputIDs.Dim(0), b.InputIDs.Dim(1))
 	}
 
 	for i, layer := range m.Layers {
@@ -309,6 +309,11 @@ func (l *Layer) Forward(x *mlx.Array, b *batch.Batch, c, side cache.Layer, ropeP
 	}
 	x = l.AttentionConnection.Inject(state, branch, cfg)
 
+	if s := l.MoE.Slots; s != nil {
+		// The router look-ahead estimates the next layer's MoE input from
+		// this residual (expert_prefetch.go).
+		s.cache.pf.setResidual(x)
+	}
 	branch, state = l.MLPConnection.Prepare(x, cfg)
 	branch = l.MoE.Forward(branch, cfg)
 	return l.MLPConnection.Inject(state, branch, cfg)

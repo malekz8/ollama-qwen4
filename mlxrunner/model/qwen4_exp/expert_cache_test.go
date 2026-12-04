@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/ollama/ollama/mlx"
 	"github.com/ollama/ollama/mlx/mlxtest"
@@ -48,18 +49,25 @@ func TestExpertCacheExactMatchesResident(t *testing.T) {
 			slots                     int
 			direct, overlap, skip     bool
 			wantOverlap, wantSegments bool
+			prefetch                  prefetchPredictor
+			delay                     time.Duration // per read: a slow disk leaves prefetches running or queued
 		}{
-			{tinySlots, true, true, true, true, true},
-			{tinySlots, true, false, false, false, true},
-			{tinySlots, true, true, false, true, true},
-			{tinySlots, false, false, true, false, true},
-			{tinyTopK, true, true, true, true, true},
-			{tinyExperts, true, true, true, false, false},
+			{tinySlots, true, true, true, true, true, prefetchTau, 0},
+			{tinySlots, true, true, true, true, true, prefetchOff, 0},
+			{tinySlots, true, true, true, true, true, prefetchRouter, 0},
+			{tinySlots, true, true, true, true, true, prefetchTau, 2 * time.Millisecond},
+			{tinySlots, true, false, false, false, true, prefetchTau, 0},
+			{tinySlots, true, true, false, true, true, prefetchTau, 0},
+			{tinySlots, false, false, true, false, true, prefetchTau, 0}, // no direct slots: no prefetch
+			{tinyTopK, true, true, true, true, true, prefetchTau, 0},
+			{tinyExperts, true, true, true, false, false, prefetchTau, 0},
 		} {
-			name := fmt.Sprintf("slots=%d/direct=%v/overlap=%v/skip=%v", tc.slots, tc.direct, tc.overlap, tc.skip)
+			name := fmt.Sprintf("slots=%d/direct=%v/overlap=%v/skip=%v/prefetch=%v/delay=%v", tc.slots, tc.direct, tc.overlap, tc.skip, tc.prefetch, tc.delay)
 			cfg := tinyCacheConfig(f, expertModeExact, tc.slots)
 			cfg.DirectSlots, cfg.Overlap, cfg.SkipDropped = tc.direct, tc.overlap, tc.skip
+			cfg.Prefetch.Predictor = tc.prefetch
 			m := f.model(t, &cfg)
+			m.experts.store.readDelay = tc.delay
 			for l, layer := range m.Layers {
 				if s := layer.MoE.Slots; s == nil || s.slots != tc.slots || layer.MoE.GateUp.Weight.Dim(0) != tc.slots {
 					t.Fatalf("%s: layer %d slot bank is not %d experts", name, l, tc.slots)
@@ -85,6 +93,19 @@ func TestExpertCacheExactMatchesResident(t *testing.T) {
 			if tc.direct && st.DirectLoads != st.Loads || !tc.direct && st.DirectLoads != 0 {
 				t.Fatalf("%s: direct loads %d of %d", name, st.DirectLoads, st.Loads)
 			}
+			prefetching := tc.prefetch != prefetchOff && tc.direct && tc.slots < tinyExperts
+			if prefetching != (st.PrefetchQueued > 0) || prefetching != (st.PrefetchLoaded > 0) ||
+				st.PrefetchLoaded+st.PrefetchLate+st.PrefetchFailed != st.PrefetchQueued ||
+				st.PrefetchUsed+st.PrefetchWasted != st.PrefetchLoaded || st.PrefetchFailed != 0 {
+				t.Fatalf("%s: prefetch counters %+v", name, st)
+			}
+			if tc.delay > 0 && (st.PrefetchLate == 0 || st.PrefetchWait == 0) {
+				t.Fatalf("%s: a slow disk left no prefetch read late or running: %+v", name, st)
+			}
+			if prefetching && st.PrefetchUsed == 0 {
+				t.Fatalf("%s: no prefetched expert was used: %+v", name, st)
+			}
+			checkSlotTables(t, name, m)
 			t.Logf("%s: %+v", name, st)
 		}
 	})
@@ -172,9 +193,41 @@ func TestExpertCacheThresholdMatchesMaskedReference(t *testing.T) {
 			if tc.tau >= 1 && st.Loads != 0 {
 				t.Fatalf("%s: loaded %d experts", name, st.Loads)
 			}
+			if tc.tau < 1 && (st.PrefetchLoaded == 0 || st.PrefetchUsed == 0) || tc.tau >= 1 && st.PrefetchQueued != 0 {
+				t.Fatalf("%s: prefetch counters %+v", name, st)
+			}
+			checkSlotTables(t, name, m)
 			t.Logf("%s: %+v", name, st)
 		}
 	})
+}
+
+// checkSlotTables checks that each bank's slot and expert maps agree and
+// that no prefetch read is outstanding.
+func checkSlotTables(t *mlxtest.T, name string, m *Model) {
+	t.Helper()
+	for l, s := range m.experts.layers {
+		n := 0
+		for slot, e := range s.slotExpert {
+			if e >= 0 {
+				n++
+				if s.expertSlot[e] != slot {
+					t.Fatalf("%s: layer %d slot %d holds expert %d, which maps to slot %d", name, l, slot, e, s.expertSlot[e])
+				}
+			}
+		}
+		for e, slot := range s.expertSlot {
+			if slot >= 0 && s.slotExpert[slot] != e {
+				t.Fatalf("%s: layer %d expert %d maps to slot %d, which holds %d", name, l, e, slot, s.slotExpert[slot])
+			}
+		}
+		if n != s.resident {
+			t.Fatalf("%s: layer %d has %d resident experts, counts %d", name, l, n, s.resident)
+		}
+		if len(m.experts.pf.jobs[l]) != 0 {
+			t.Fatalf("%s: layer %d has %d unsettled prefetch reads", name, l, len(m.experts.pf.jobs[l]))
+		}
+	}
 }
 
 func rowSum(w []float32, p, k int) float64 {

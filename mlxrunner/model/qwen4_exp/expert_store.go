@@ -96,7 +96,8 @@ type expertStore struct {
 
 	// Readers take on-demand reads (high) before prefetch reads (low), and
 	// run at most lowMax prefetch reads at once, so an on-demand read always
-	// finds a reader soon. Nothing submits low reads yet (stage B prefetch).
+	// finds a reader soon. Low reads are the router look-ahead's
+	// (expert_prefetch.go).
 	qmu        sync.Mutex
 	qcond      *sync.Cond
 	high       []expertReadJob
@@ -490,7 +491,7 @@ func (s *expertStore) readChunk(job expertReadJob) {
 	g.done(g.err)
 }
 
-// submitLow queues a prefetch read behind every on-demand read (stage B).
+// submitLow queues a prefetch read behind every on-demand read.
 func (s *expertStore) submitLow(job *expertLowJob) {
 	s.qmu.Lock()
 	if s.closed {
@@ -503,6 +504,16 @@ func (s *expertStore) submitLow(job *expertLowJob) {
 	s.low = append(s.low, job)
 	s.qmu.Unlock()
 	s.qcond.Signal()
+}
+
+// removeLow takes a queued prefetch read out of the queue (a no-op when a
+// reader took it already; its start then reports the cancellation).
+func (s *expertStore) removeLow(job *expertLowJob) {
+	s.qmu.Lock()
+	if i := slices.Index(s.low, job); i >= 0 {
+		s.low = slices.Delete(s.low, i, i+1)
+	}
+	s.qmu.Unlock()
 }
 
 // readAll reads experts in parallel and waits for all of them.

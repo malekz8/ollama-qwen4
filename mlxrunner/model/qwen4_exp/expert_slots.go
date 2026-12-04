@@ -105,13 +105,25 @@ func (s *expertSlots) forward(m *sparseMoE, xFlat, indices, scores *mlx.Array, c
 	grouped := c.grouped(rows)
 
 	idArray, weightArray := indices.AsType(mlx.DTypeInt32), scores.AsType(mlx.DTypeFloat32)
+	// The next layer's look-ahead rides on the routing sync.
+	look := c.pf.scores(s, xFlat, rows)
 	syncStart := time.Now()
-	mlx.Eval(idArray, weightArray)
+	if look != nil {
+		mlx.Eval(idArray, weightArray, look)
+	} else {
+		mlx.Eval(idArray, weightArray)
+	}
 	defer c.hostDone(c.syncDone(syncStart))
 	ids, w := idArray.Ints(), weightArray.Floats()
+	// Prefetch reads into this bank become resident (or are cancelled)
+	// before the visit looks at its slots; the next layer's reads are
+	// queued behind this visit's own.
+	predicted := c.pf.settle(s, ids)
+	defer c.pf.flush()
 
 	keep := make([]bool, len(ids))
 	resident := make([]bool, len(ids))
+	norm := make([]float64, k)
 	misses, dropped := 0, 0
 	var droppedMass float64
 	threshold := c.cfg.Mode == expertModeThreshold
@@ -127,19 +139,27 @@ func (s *expertSlots) forward(m *sparseMoE, xFlat, indices, scores *mlx.Array, c
 			// The weight rule on the token's normalized top-k weights: a
 			// missing expert is read when its weight is >= tau (tau 0 reads
 			// every one; tau >= 1 reads none). Exact keeps every route.
-			norm := float64(w[p]) / max(sum, 1e-30)
-			keep[p] = !threshold || resident[p] || tau <= 0 || (tau < 1 && norm >= tau)
+			norm[j] = float64(w[p]) / max(sum, 1e-30)
+			keep[p] = !threshold || resident[p] || tau <= 0 || (tau < 1 && norm[j] >= tau)
+		}
+		for j := range k {
+			p := row*k + j
 			if !resident[p] {
 				misses++
 			}
 			if !keep[p] {
 				dropped++
-				droppedMass += norm
+				droppedMass += norm[j]
 			}
 		}
 	}
 	c.countRoutes(len(ids), misses)
 	c.countDropped(dropped, droppedMass)
+	if predicted {
+		c.statsMu.Lock()
+		c.stats.PrefetchMisses += uint64(misses)
+		c.statsMu.Unlock()
+	}
 	c.clock++
 
 	var need []int32
@@ -153,6 +173,7 @@ func (s *expertSlots) forward(m *sparseMoE, xFlat, indices, scores *mlx.Array, c
 	if c.hook != nil {
 		c.hook(expertVisit{layer: s.layer, rows: rows, ids: ids, weights: w, resident: resident, keep: keep, need: need})
 	}
+	c.pf.predict(s, look, rows)
 
 	kept := scores
 	if dropped != 0 {
@@ -571,7 +592,7 @@ func (s *expertSlots) loadDirect(missing, victims []int, views [expertParts][]by
 			dsts[i][p] = slotPart(views[p], victims[i], parts[p].stride)
 		}
 	}
-	err := c.store.readAll(s.layer, missing, dsts)
+	err := c.readAll(s.layer, missing, dsts)
 	c.addReadWait(time.Since(start))
 	if err != nil {
 		panic(fmt.Sprintf("Qwen expert cache: %v", err))

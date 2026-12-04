@@ -176,7 +176,7 @@ func (f *expertFixture) model(t *mlxtest.T, cfg *expertCacheConfig) *Model {
 func (f *expertFixture) forward(m *Model, x *mlx.Array) *mlx.Array {
 	tokens := x.Dim(1)
 	if m.experts != nil {
-		m.experts.beginForward(tokens)
+		m.experts.beginForward(x.Dim(0), tokens)
 	}
 	for _, layer := range m.Layers {
 		x = m.layerScope(func() *mlx.Array { return mlx.Add(x, layer.MoE.Forward(x, m.Config)) })

@@ -1,6 +1,7 @@
 package qwen4_exp
 
 import (
+	"errors"
 	"fmt"
 	"log/slog"
 	"sync"
@@ -48,6 +49,40 @@ type ExpertCacheStats struct {
 	Segmented, Segments uint64
 	OverlapVisits       uint64
 	DirectLoads         uint64
+
+	// Router look-ahead prefetch (expert_prefetch.go). PrefetchVisits counts
+	// the visits that were predicted, PrefetchPredicted their predicted
+	// experts that were not resident, PrefetchQueued the reads queued into
+	// victim slots. When the target visit came, PrefetchLate reads had not
+	// started (cancelled; the visit read them on demand if it needed them),
+	// PrefetchLoaded had finished or were waited for (PrefetchWait), and of
+	// those PrefetchUsed were routed by the visit (hits) and PrefetchWasted
+	// were not. PrefetchMisses counts the predicted visits' misses after
+	// settling (the experts prefetch did not cover).
+	Prefetch                                     string
+	PrefetchVisits, PrefetchPredicted            uint64
+	PrefetchQueued, PrefetchLate, PrefetchLoaded uint64
+	PrefetchUsed, PrefetchWasted, PrefetchFailed uint64
+	PrefetchMisses                               uint64
+	PrefetchWait                                 time.Duration
+}
+
+// PrefetchHitRate is the share of prefetched experts the target visit
+// routed (NaN-free: 0 without prefetches).
+func (s ExpertCacheStats) PrefetchHitRate() float64 {
+	if s.PrefetchLoaded == 0 {
+		return 0
+	}
+	return float64(s.PrefetchUsed) / float64(s.PrefetchLoaded)
+}
+
+// PrefetchRecall is the share of the predicted visits' would-be misses that
+// prefetch made resident in time.
+func (s ExpertCacheStats) PrefetchRecall() float64 {
+	if n := s.PrefetchUsed + s.PrefetchMisses; n > 0 {
+		return float64(s.PrefetchUsed) / float64(n)
+	}
+	return 0
 }
 
 // PerToken divides a counter by the tokens forwarded.
@@ -80,6 +115,14 @@ func (s ExpertCacheStats) LogValue() slog.Value {
 		slog.Float64("host_ms_per_token", s.PerToken(float64(s.HostTime.Microseconds())/1e3)),
 		slog.Uint64("segmented", s.Segmented),
 		slog.Uint64("overlap_visits", s.OverlapVisits),
+		slog.String("prefetch", s.Prefetch),
+		slog.Float64("prefetch_queued_per_token", s.PerToken(float64(s.PrefetchQueued))),
+		slog.Float64("prefetch_used_per_token", s.PerToken(float64(s.PrefetchUsed))),
+		slog.Float64("prefetch_wasted_per_token", s.PerToken(float64(s.PrefetchWasted))),
+		slog.Float64("prefetch_late_per_token", s.PerToken(float64(s.PrefetchLate))),
+		slog.Float64("prefetch_hit_rate", s.PrefetchHitRate()),
+		slog.Float64("prefetch_recall", s.PrefetchRecall()),
+		slog.Float64("prefetch_wait_ms_per_token", s.PerToken(float64(s.PrefetchWait.Microseconds())/1e3)),
 		slog.Int("slots", s.Slots),
 		slog.Float64("slot_mb", float64(s.SlotBytes)/1e6),
 	)
@@ -107,6 +150,16 @@ func (s ExpertCacheStats) sub(o ExpertCacheStats) ExpertCacheStats {
 	s.Segments -= o.Segments
 	s.OverlapVisits -= o.OverlapVisits
 	s.DirectLoads -= o.DirectLoads
+	s.PrefetchVisits -= o.PrefetchVisits
+	s.PrefetchPredicted -= o.PrefetchPredicted
+	s.PrefetchQueued -= o.PrefetchQueued
+	s.PrefetchLate -= o.PrefetchLate
+	s.PrefetchLoaded -= o.PrefetchLoaded
+	s.PrefetchUsed -= o.PrefetchUsed
+	s.PrefetchWasted -= o.PrefetchWasted
+	s.PrefetchFailed -= o.PrefetchFailed
+	s.PrefetchMisses -= o.PrefetchMisses
+	s.PrefetchWait -= o.PrefetchWait
 	return s
 }
 
@@ -117,6 +170,9 @@ type expertCache struct {
 	topK    int
 	layers  []*expertSlots
 	scope   *mlx.Scope
+	model   *Model
+
+	pf *prefetcher // router look-ahead (expert_prefetch.go)
 
 	clock    uint64
 	forwards uint64
@@ -126,8 +182,7 @@ type expertCache struct {
 	// logged is the snapshot of the last LogRequestStats.
 	logged ExpertCacheStats
 
-	// hook sees every visit after its routing read (tests; the stage B
-	// router look-ahead and draft-row policy hang off the same point).
+	// hook (tests) sees every visit after its routing read.
 	hook func(expertVisit)
 
 	// checkInPlace (tests) counts slice-update slot writes that moved a
@@ -149,6 +204,8 @@ func newExpertCache(cfg expertCacheConfig, store *expertStore, experts, topK int
 		scope: mlx.NewScope(), buffers: map[int64]*sync.Pool{},
 	}
 	c.stats.Mode = cfg.Mode.String()
+	c.pf = newPrefetcher(c, cfg.Prefetch, len(store.layers))
+	c.stats.Prefetch = cfg.Prefetch.String()
 	// Every slot fill allocates host-to-GPU buffers; without a cap the
 	// allocator keeps the freed ones (OLLAMA_QWEN4_MLX_CACHE_MB).
 	previous := mlx.SetCacheLimit(cfg.MLXCacheMB << 20)
@@ -220,6 +277,13 @@ func (c *expertCache) attach(m *Model) error {
 		// Materialize each layer before the next reuses the host buffers.
 		mlx.Eval(arrays...)
 	}
+	c.model = m
+	if c.cfg.Prefetch.Predictor != prefetchOff && !c.cfg.DirectSlots {
+		slog.Warn("Qwen expert prefetch needs direct slot writes; it is off", "setting", envDirectSlots)
+		c.cfg.Prefetch.Predictor = prefetchOff
+		c.pf.cfg = c.cfg.Prefetch
+		c.stats.Prefetch = c.cfg.Prefetch.String()
+	}
 	c.stats.Slots, c.stats.Experts, c.stats.SlotBytes = all, n*c.experts, total
 	var full int64
 	for _, b := range perExpert {
@@ -229,13 +293,15 @@ func (c *expertCache) attach(m *Model) error {
 		"resident_mb", float64(total)/1e6, "all_experts_mb", float64(full)/1e6,
 		"budget_mb", float64(c.cfg.BudgetBytes)/1e6, "auto_budget", c.cfg.AutoBudget.on, "tau", c.cfg.Tau,
 		"renorm", c.cfg.Renorm, "readers", c.cfg.Readers, "read_chunk_kb", c.cfg.ReadChunkKB,
-		"direct_slots", c.cfg.DirectSlots, "overlap", c.cfg.Overlap, "skip_dropped", c.cfg.SkipDropped)
+		"direct_slots", c.cfg.DirectSlots, "overlap", c.cfg.Overlap, "skip_dropped", c.cfg.SkipDropped,
+		"prefetch", c.cfg.Prefetch.String())
 	return nil
 }
 
-// beginForward runs before each target forward of tokens rows per sequence.
-// Stage B prefetch starts its look-ahead here.
-func (c *expertCache) beginForward(tokens int) {
+// beginForward runs before each target forward of seqs sequences of rows
+// token rows. Prefetch reads a stopped forward left are settled.
+func (c *expertCache) beginForward(seqs, rows int) {
+	c.pf.settleAll()
 	c.forwards++
 	if c.forwards%256 == 0 {
 		slog.Debug("Qwen expert cache", "stats", c.Stats())
@@ -244,6 +310,7 @@ func (c *expertCache) beginForward(tokens int) {
 
 // endForward counts the forward's tokens and returns hidden unchanged.
 func (c *expertCache) endForward(hidden *mlx.Array, tokens int) *mlx.Array {
+	c.pf.residual = nil
 	c.statsMu.Lock()
 	c.stats.Tokens += uint64(tokens)
 	c.stats.Forwards++
@@ -353,7 +420,7 @@ func (c *expertCache) fetchExperts(layer int, missing []int) (bufs [][]byte, par
 		bufs[i] = c.buffer(size)
 		parts[i] = c.store.split(layer, bufs[i])
 	}
-	if err := c.store.readAll(layer, missing, parts); err != nil {
+	if err := c.readAll(layer, missing, parts); err != nil {
 		for _, b := range bufs {
 			c.release(b)
 		}
@@ -362,9 +429,27 @@ func (c *expertCache) fetchExperts(layer int, missing []int) (bufs [][]byte, par
 	return bufs, parts, nil
 }
 
+// readAll reads experts of a layer in parallel and waits for them; the
+// running visit's prefetch reads are queued right behind them.
+func (c *expertCache) readAll(layer int, experts []int, dsts [][expertParts][]byte) error {
+	var wg sync.WaitGroup
+	errs := make([]error, len(experts))
+	for i, e := range experts {
+		wg.Add(1)
+		c.store.submit(layer, e, dsts[i], func(err error) {
+			errs[i] = err
+			wg.Done()
+		})
+	}
+	c.pf.flush()
+	wg.Wait()
+	return errors.Join(errs...)
+}
+
 // Close waits for queued reads, closes the blob files and frees the markers.
 func (c *expertCache) Close() {
 	c.closeOnce.Do(func() {
+		c.pf.settleAll()
 		c.store.Close()
 		c.scope.Close()
 	})

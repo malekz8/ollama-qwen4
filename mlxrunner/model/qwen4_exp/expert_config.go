@@ -99,12 +99,16 @@ type expertCacheConfig struct {
 	// visit's gathers instead of running them on a stand-in expert with
 	// weight 0. On by default.
 	SkipDropped bool
+	// Prefetch is the router look-ahead (expert_prefetch.go,
+	// OLLAMA_QWEN4_PREFETCH, OLLAMA_QWEN4_PREFETCH_N); needs DirectSlots.
+	Prefetch prefetchConfig
 }
 
 func defaultExpertCacheConfig() expertCacheConfig {
 	return expertCacheConfig{
 		Tau: defaultExpertTau, Readers: 8, ReadChunkKB: 1024, MLXCacheMB: defaultMLXCacheMB,
 		DirectSlots: true, Overlap: true, SkipDropped: true,
+		Prefetch: defaultPrefetchConfig(),
 	}
 }
 
@@ -170,6 +174,9 @@ func loadExpertCacheConfig() (cfg expertCacheConfig, enabled bool, err error) {
 			}
 			*setting.dst = n
 		}
+	}
+	if cfg.Prefetch, err = prefetchConfigFromEnv(); err != nil {
+		return cfg, false, err
 	}
 	return cfg, cfg.Mode != expertModeResident, nil
 }
