@@ -1,0 +1,258 @@
+package qwen4_exp
+
+import (
+	"fmt"
+	"math"
+	"os"
+	"strconv"
+	"strings"
+)
+
+// The SSD expert cache keeps a budgeted number of each layer's routed
+// experts resident in slot banks and reads the others from the model's blob
+// files on demand (ported from inkling2's expert_*.go; see INKLING.md).
+const (
+	envExpertMode      = "OLLAMA_QWEN4_EXPERT_MODE"
+	envExpertBudget    = "OLLAMA_QWEN4_EXPERT_BUDGET_MB"
+	envExpertTau       = "OLLAMA_QWEN4_EXPERT_TAU"
+	envThresholdRenorm = "OLLAMA_QWEN4_THRESHOLD_RENORM"
+	envExpertReaders   = "OLLAMA_QWEN4_EXPERT_READERS"
+	envReadChunkKB     = "OLLAMA_QWEN4_READ_CHUNK_KB"
+	envMLXCacheMB      = "OLLAMA_QWEN4_MLX_CACHE_MB"
+	envDirectSlots     = "OLLAMA_QWEN4_DIRECT_SLOTS"
+	envOverlap         = "OLLAMA_QWEN4_OVERLAP"
+	envSkipDropped     = "OLLAMA_QWEN4_SKIP_DROPPED"
+
+	defaultExpertBudget = "auto:2000-5000"
+	defaultExpertTau    = 0.08
+	// defaultMLXCacheMB caps MLX's buffer cache while the expert cache runs:
+	// every slot fill allocates host-to-GPU buffers, and without a cap the
+	// allocator keeps the freed ones (inkling2 saw critical memory pressure).
+	defaultMLXCacheMB = 256
+)
+
+type expertMode int
+
+const (
+	// expertModeThreshold keeps the model's top-k and reads a missing expert
+	// only when its renormalized weight is at least tau; lighter missing
+	// routes are dropped (weight 0).
+	expertModeThreshold expertMode = iota
+	// expertModeExact keeps the model's routing and reads every missing
+	// expert before the layer runs. Output is bit identical to the fully
+	// resident model.
+	expertModeExact
+	// expertModeResident loads every expert into RAM (the cache is off).
+	expertModeResident
+)
+
+func (m expertMode) String() string {
+	switch m {
+	case expertModeExact:
+		return "exact"
+	case expertModeResident:
+		return "resident"
+	}
+	return "threshold"
+}
+
+func parseExpertMode(s string) (expertMode, error) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "", "threshold":
+		return expertModeThreshold, nil
+	case "exact":
+		return expertModeExact, nil
+	case "resident", "off":
+		return expertModeResident, nil
+	}
+	return 0, fmt.Errorf("%s=%q: want threshold, exact or resident", envExpertMode, s)
+}
+
+type expertCacheConfig struct {
+	Mode expertMode
+	// BudgetBytes is the RAM for resident expert slots across all layers.
+	BudgetBytes int64
+	// AutoBudget is set when BudgetBytes was chosen from free memory.
+	AutoBudget autoBudget
+	// Tau is the threshold mode's weight rule: a missing expert is read when
+	// its renormalized top-k weight is >= Tau (Tau 0 reads every one, the
+	// exact routing; Tau >= 1 reads none).
+	Tau float64
+	// Renorm scales a token's kept weights back to its full routing mass
+	// when routes were dropped (inkling2's THRESHOLD_RENORM; off by default).
+	Renorm bool
+	// Readers is the number of parallel blob readers.
+	Readers int
+	// ReadChunkKB splits on-demand expert reads into jobs of this many KB
+	// shared by all readers (0: one reader per expert).
+	ReadChunkKB int
+	// MLXCacheMB caps the MLX buffer cache.
+	MLXCacheMB int
+	// DirectSlots writes read experts straight into the slot banks' unified
+	// memory instead of through a staging buffer and an MLX slice update.
+	// Same bytes; on by default.
+	DirectSlots bool
+	// Overlap queues a decode visit's resident routes before its SSD reads
+	// finish. Same result; on by default; needs DirectSlots.
+	Overlap bool
+	// SkipDropped leaves the routes the threshold drops out of a decode
+	// visit's gathers instead of running them on a stand-in expert with
+	// weight 0. On by default.
+	SkipDropped bool
+}
+
+func defaultExpertCacheConfig() expertCacheConfig {
+	return expertCacheConfig{
+		Tau: defaultExpertTau, Readers: 8, ReadChunkKB: 1024, MLXCacheMB: defaultMLXCacheMB,
+		DirectSlots: true, Overlap: true, SkipDropped: true,
+	}
+}
+
+// loadExpertCacheConfig reads the cache settings. enabled is false in
+// resident mode.
+func loadExpertCacheConfig() (cfg expertCacheConfig, enabled bool, err error) {
+	cfg = defaultExpertCacheConfig()
+	if cfg.Mode, err = parseExpertMode(os.Getenv(envExpertMode)); err != nil {
+		return cfg, false, err
+	}
+	if v := os.Getenv(envMLXCacheMB); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 0 {
+			return cfg, false, fmt.Errorf("%s=%q: want megabytes >= 0", envMLXCacheMB, v)
+		}
+		cfg.MLXCacheMB = n
+	}
+	budget := os.Getenv(envExpertBudget)
+	if budget == "" {
+		budget = defaultExpertBudget
+	}
+	if cfg.BudgetBytes, cfg.AutoBudget, err = parseBudget(budget, int64(cfg.MLXCacheMB)<<20); err != nil {
+		return cfg, false, err
+	}
+	if v := os.Getenv(envExpertTau); v != "" {
+		tau, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+		if err != nil || math.IsNaN(tau) || tau < 0 {
+			return cfg, false, fmt.Errorf("%s=%q: want a number >= 0", envExpertTau, v)
+		}
+		cfg.Tau = tau
+	}
+	for _, setting := range []struct {
+		name string
+		dst  *bool
+	}{
+		{envThresholdRenorm, &cfg.Renorm},
+		{envDirectSlots, &cfg.DirectSlots},
+		{envOverlap, &cfg.Overlap},
+		{envSkipDropped, &cfg.SkipDropped},
+	} {
+		switch v := strings.ToLower(strings.TrimSpace(os.Getenv(setting.name))); v {
+		case "":
+		case "1", "on", "true":
+			*setting.dst = true
+		case "0", "off", "false":
+			*setting.dst = false
+		default:
+			return cfg, false, fmt.Errorf("%s=%q: want on or off", setting.name, v)
+		}
+	}
+	for _, setting := range []struct {
+		name string
+		dst  *int
+		min  int
+	}{
+		{envExpertReaders, &cfg.Readers, 1},
+		{envReadChunkKB, &cfg.ReadChunkKB, 0},
+	} {
+		if v := os.Getenv(setting.name); v != "" {
+			n, err := strconv.Atoi(v)
+			if err != nil || n < setting.min {
+				return cfg, false, fmt.Errorf("%s=%q: want an integer >= %d", setting.name, v, setting.min)
+			}
+			*setting.dst = n
+		}
+	}
+	return cfg, cfg.Mode != expertModeResident, nil
+}
+
+// parseBudget reads a budget in MB or an auto spec. Auto budgets are chosen
+// now from reclaimable memory.
+func parseBudget(v string, mlxCacheBytes int64) (int64, autoBudget, error) {
+	a, isAuto, err := parseAutoBudget(v)
+	if err != nil {
+		return 0, a, err
+	}
+	if isAuto {
+		free, ferr := reclaimableMemory()
+		return a.choose(free, ferr, mlxCacheBytes), a, nil
+	}
+	mb, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+	if err != nil || math.IsNaN(mb) || mb <= 0 {
+		return 0, a, fmt.Errorf("%s=%q: want megabytes > 0, auto or auto:MIN-MAX", envExpertBudget, v)
+	}
+	return int64(mb * 1e6), a, nil
+}
+
+// allocateSlots shares budget bytes among layers in proportion to weights.
+// Each layer gets between minSlots and experts slots; perExpert holds one
+// expert's bytes per layer. (inkling2's allocator.)
+func allocateSlots(perExpert []int64, weights []float64, budget int64, experts, minSlots int) ([]int, error) {
+	n := len(perExpert)
+	slots := make([]int, n)
+	total := func(s []int) int64 {
+		var sum int64
+		for i, v := range s {
+			sum += int64(v) * perExpert[i]
+		}
+		return sum
+	}
+	for i := range slots {
+		slots[i] = experts
+	}
+	if total(slots) <= budget {
+		return slots, nil
+	}
+	for i := range slots {
+		slots[i] = minSlots
+	}
+	if need := total(slots); need > budget {
+		return nil, fmt.Errorf("Qwen expert budget %.0f MB is below the minimum of %d experts per layer (%.0f MB)",
+			float64(budget)/1e6, minSlots, float64(need)/1e6)
+	}
+	at := func(k float64) []int {
+		s := make([]int, n)
+		for i := range s {
+			s[i] = min(experts, max(minSlots, int(math.Floor(k*weights[i]))))
+		}
+		return s
+	}
+	lo, hi := 0.0, 1.0
+	for total(at(hi)) <= budget && hi < 1e12 {
+		hi *= 2
+	}
+	for range 100 {
+		mid := (lo + hi) / 2
+		if total(at(mid)) <= budget {
+			lo = mid
+		} else {
+			hi = mid
+		}
+	}
+	slots = at(lo)
+	// Hand out what the rounding left, to the layers furthest below their share.
+	for {
+		used := total(slots)
+		best, gap := -1, math.Inf(-1)
+		for i := range slots {
+			if slots[i] >= experts || used+perExpert[i] > budget {
+				continue
+			}
+			if g := lo*weights[i] - float64(slots[i]); g > gap {
+				best, gap = i, g
+			}
+		}
+		if best < 0 {
+			return slots, nil
+		}
+		slots[best]++
+	}
+}
