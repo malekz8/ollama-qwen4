@@ -69,6 +69,24 @@ func refKLD(rec *refRecord, lq []float32) float64 {
 // Delta 0 means lenient off (the runner's OLLAMA_SPEC_LENIENT=0): then
 // q a = min(p, q) and R = sum max(0, q - p) = sum max(0, p - q), so p' = p
 // (standard speculative sampling is lossless).
+//
+// What the tool's lenient KLD assumes (cmd/qwen4-kld -lenient):
+//   - one draft token per step (depth 1), drafted teacher-forced: the MTP
+//     draft caches hold the true tokens' pairs, as after every accepted
+//     round; deeper drafts (chained MTP steps, earlier rejections) are not
+//     modelled, and in -block runs each row still gets its depth-1 draft;
+//   - sampled decoding at -temp with no top_k / top_p / min_p, penalties or
+//     think bias (the model's top_k 20 / top_p 0.95 are off), so p and q are
+//     plain softmaxes of the policy's and the head's logits over the whole
+//     vocabulary; greedy decoding (T = 0) is not covered;
+//   - p' is computed exactly on the full vocabulary in float64 from float32
+//     p and q; only the final KL is taken over the reference's top-K plus a
+//     tail bucket (exact_T on S is the stored log-probs rescaled by the
+//     stored logsumexp(lp / T), so it is exact on S at any T);
+//   - a window's first scored position has no draft when nothing precedes
+//     it (prefill 0): there p' = p;
+//   - a p'(x) of 0 counts as 1e-30 (finite, large KL), which only happens
+//     when the lenient rule takes all of the draft's mass and q(x) = 0.
 
 // inducedDist writes p' for target p and draft q (full distributions over
 // the same tokens) into out and returns the acceptance probability
