@@ -20,7 +20,8 @@ type expertSlots struct {
 	expertSlot []int // slot of each expert, -1 if not resident
 	lastUse    []uint64
 	resident   int
-	recency    recency // LRU order of needed experts (expert_layer_stats.go)
+	recency    recency   // LRU order of needed experts (expert_layer_stats.go)
+	uses       useCounts // decayed use counts (OLLAMA_QWEN4_EVICT=lfu)
 
 	// marker is the last expert output built from the bank. Slot writes
 	// wait for it and then synchronize the stream: no queued or running
@@ -34,7 +35,7 @@ func newExpertSlots(c *expertCache, layer, slots int, order []int) *expertSlots 
 	s := &expertSlots{
 		cache: c, layer: layer, slots: slots,
 		slotExpert: make([]int, slots), expertSlot: make([]int, c.experts), lastUse: make([]uint64, slots),
-		recency: recency{last: make([]uint64, c.experts)},
+		recency: recency{last: make([]uint64, c.experts)}, uses: newUseCounts(c.experts),
 	}
 	for i := range s.expertSlot {
 		s.expertSlot[i] = -1
@@ -107,14 +108,21 @@ func (s *expertSlots) forward(m *sparseMoE, xFlat, indices, scores *mlx.Array, c
 	grouped := c.grouped(rows)
 
 	idArray, weightArray := indices.AsType(mlx.DTypeInt32), scores.AsType(mlx.DTypeFloat32)
-	// The next layer's look-ahead rides on the routing sync.
+	// The trace's look-ahead (route_trace.go) and the next layer's
+	// prefetch look-ahead ride on the routing sync.
+	lookIDs, lookProbs := c.traceLook(s, c.pf.residual, xFlat, rows)
 	look := c.pf.scores(s, xFlat, rows)
 	syncStart := time.Now()
+	evals := []*mlx.Array{idArray, weightArray}
 	if look != nil {
-		mlx.Eval(idArray, weightArray, look)
-	} else {
-		mlx.Eval(idArray, weightArray)
+		evals = append(evals, look)
 	}
+	for d := range lookIDs {
+		if lookIDs[d] != nil {
+			evals = append(evals, lookIDs[d], lookProbs[d])
+		}
+	}
+	mlx.Eval(evals...)
 	defer c.hostDone(c.syncDone(syncStart))
 	ids, w := idArray.Ints(), weightArray.Floats()
 	// Prefetch reads into this bank become resident (or are cancelled)
@@ -194,8 +202,20 @@ func (s *expertSlots) forward(m *sparseMoE, xFlat, indices, scores *mlx.Array, c
 	slices.Sort(need)
 	need = slices.Compact(need)
 	s.observeVisit(rows, len(ids), misses, need)
+	if c.cfg.Evict.LFU {
+		s.uses.visit(need, c.cfg.Evict.Decay)
+	}
 	if c.hook != nil {
 		c.hook(expertVisit{layer: s.layer, rows: rows, ids: ids, weights: w, resident: resident, keep: keep, need: need})
+	}
+	if c.trace != nil {
+		traceIDs, traceW := make([][]int32, len(lookIDs)), make([][]float32, len(lookIDs))
+		for d := range lookIDs {
+			if lookIDs[d] != nil {
+				traceIDs[d], traceW[d] = lookIDs[d].Ints(), lookProbs[d].Floats()
+			}
+		}
+		c.trace.add(c.forwards, s.layer, rows, ids, w, resident, keep, traceIDs, traceW)
 	}
 	c.pf.predict(s, look, rows)
 
@@ -535,15 +555,7 @@ func (s *expertSlots) loadWith(need []int32, overlapViews [expertParts][]byte, o
 			victims = append(victims, slot)
 		}
 	}
-	slices.SortStableFunc(victims, func(a, b int) int {
-		if (s.slotExpert[a] < 0) != (s.slotExpert[b] < 0) {
-			if s.slotExpert[a] < 0 {
-				return -1
-			}
-			return 1
-		}
-		return cmp.Compare(s.lastUse[a], s.lastUse[b])
-	})
+	slices.SortStableFunc(victims, s.victimOrder)
 	if len(victims) < len(missing) {
 		panic(fmt.Sprintf("Qwen expert cache layer %d: %d missing experts for %d free slots", s.layer, len(missing), len(victims)))
 	}

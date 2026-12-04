@@ -14,6 +14,9 @@ type sparseMoE struct {
 	Down       *expertProjection
 	SharedGate nn.LinearLayer
 	Shared     *denseMLP
+	// SharedIn is the shared expert's gate and up projections and its gate
+	// scalar as one matmul (fuse.go); nil when they could not be merged.
+	SharedIn *MergedLinear
 
 	// Slots is set when GateUp and Down are slot banks of the SSD expert
 	// cache (expert_slots.go) holding only some of the layer's experts; the
@@ -128,6 +131,10 @@ func (m *Model) loadSparseMoE(linears model.LinearFactory, tensors map[string]*m
 	if moe.Shared.GateProj == nil || moe.Shared.UpProj == nil || moe.Shared.DownProj == nil {
 		return nil, fmt.Errorf("missing shared expert projection at %s", prefix)
 	}
+	if merged := mergeLinears(moe.Shared.GateProj, moe.Shared.UpProj, moe.SharedGate); merged != nil {
+		moe.SharedIn = merged
+		moe.Shared.GateProj, moe.Shared.UpProj, moe.SharedGate = merged.Parts[0], merged.Parts[1], merged.Parts[2]
+	}
 	return moe, nil
 }
 
@@ -147,6 +154,7 @@ func loadExpertGlobalScale(tensors map[string]*mlx.Array, base string, experts i
 
 func (m *sparseMoE) Forward(x *mlx.Array, cfg *Config) *mlx.Array {
 	indices, scores := m.route(x, cfg)
+	splitMark(&splitTimes.Router, indices, scores)
 	dims := x.Dims()
 	rows, topK := dims[0]*dims[1], int(cfg.NumExpertsPerTok)
 	xFlat := mlx.Reshape(x, int32(rows), cfg.HiddenSize)
@@ -214,8 +222,15 @@ func (m *sparseMoE) weightRoutes(x, down, scores *mlx.Array, cfg *Config) *mlx.A
 	scores = mlx.Reshape(scores, B, L, topK)
 	out := mlx.Sum(mlx.Mul(differentiated, mlx.ExpandDims(scores, -1)), 2, false)
 
-	shared := m.Shared.Forward(x)
-	shared = mlx.Mul(shared, mlx.Sigmoid(m.SharedGate.Forward(x)))
+	var shared *mlx.Array
+	if m.SharedIn != nil && fuseKernels && int(B*L) <= mergedRowsMax {
+		p := m.SharedIn.forward(x)
+		shared = m.Shared.DownProj.Forward(mlx.SwiGLU(p[0], p[1]))
+		shared = mlx.Mul(shared, mlx.Sigmoid(p[2]))
+	} else {
+		shared = m.Shared.Forward(x)
+		shared = mlx.Mul(shared, mlx.Sigmoid(m.SharedGate.Forward(x)))
+	}
 	return mlx.Add(out, shared)
 }
 

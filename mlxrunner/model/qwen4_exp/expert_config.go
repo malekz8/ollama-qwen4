@@ -111,6 +111,9 @@ type expertCacheConfig struct {
 	// Rebalance moves slots between layers at request boundaries
 	// (OLLAMA_QWEN4_SLOT_REBALANCE); off by default.
 	Rebalance rebalanceConfig
+	// Evict picks eviction victims (expert_evict.go, OLLAMA_QWEN4_EVICT);
+	// lru by default.
+	Evict evictPolicy
 	// LayerStatsPath receives one JSON line of per-layer counters per
 	// request (OLLAMA_QWEN4_LAYER_STATS).
 	LayerStatsPath string
@@ -203,6 +206,9 @@ func loadExpertCacheConfigFrom(getenv func(string) string) (cfg expertCacheConfi
 		return cfg, false, err
 	}
 	if cfg.Rebalance, err = parseRebalance(getenv(envSlotRebalance)); err != nil {
+		return cfg, false, err
+	}
+	if cfg.Evict, err = parseEvict(getenv(envEvict)); err != nil {
 		return cfg, false, err
 	}
 	cfg.LayerStatsPath = strings.TrimSpace(getenv(envLayerStats))

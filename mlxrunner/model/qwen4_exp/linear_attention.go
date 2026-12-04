@@ -16,6 +16,9 @@ type linearAttention struct {
 	B   nn.LinearLayer
 	A   nn.LinearLayer
 	Out nn.LinearLayer
+	// InProj is QKV, Z, B and A as one matmul (fuse.go); nil when they
+	// could not be merged.
+	InProj *MergedLinear
 
 	Conv       *nn.Conv1d
 	NormWeight *mlx.Array
@@ -35,6 +38,10 @@ func loadLinearAttention(linears model.LinearFactory, tensors map[string]*mlx.Ar
 	var err error
 	if a.QKV == nil || a.Z == nil || a.B == nil || a.A == nil || a.Out == nil {
 		return nil, fmt.Errorf("missing linear attention projection at %s", prefix)
+	}
+	if m := mergeLinears(a.QKV, a.Z, a.B, a.A); m != nil {
+		a.InProj = m
+		a.QKV, a.Z, a.B, a.A = m.Parts[0], m.Parts[1], m.Parts[2], m.Parts[3]
 	}
 	convWeight, err := requiredArray(tensors, prefix+".conv1d.weight", prefix+".conv1d")
 	if err != nil {
@@ -77,9 +84,20 @@ func (a *linearAttention) Forward(x *mlx.Array, b *batch.Batch, c cache.Layer, c
 	B, L := int32(dims[0]), int32(dims[1])
 	valueDim := cfg.LinearNumValueHeads * cfg.LinearValueHeadDim
 
-	qkv := a.QKV.Forward(x)
-	z := mlx.Reshape(a.Z.Forward(x), B, L, cfg.LinearNumValueHeads, cfg.LinearValueHeadDim)
-	ba := mlx.Concatenate([]*mlx.Array{a.B.Forward(x), a.A.Forward(x)}, -1)
+	var qkv, z, ba *mlx.Array
+	if a.InProj != nil && fuseKernels && int(B*L) <= mergedRowsMax {
+		// One matmul; b and a are adjacent rows of the merged weight, so
+		// their slice is the concatenation.
+		y := a.InProj.Merged.Forward(x)
+		w := a.InProj.Widths
+		qkv = y.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(0, w[0]))
+		z = y.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(w[0], w[0]+w[1]))
+		ba = y.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(w[0]+w[1], w[0]+w[1]+w[2]+w[3]))
+	} else {
+		qkv, z = a.QKV.Forward(x), a.Z.Forward(x)
+		ba = mlx.Concatenate([]*mlx.Array{a.B.Forward(x), a.A.Forward(x)}, -1)
+	}
+	z = mlx.Reshape(z, B, L, cfg.LinearNumValueHeads, cfg.LinearValueHeadDim)
 
 	convTail := cfg.LinearConvKernelDim - 1
 	options := []nn.RecurrentOption{nn.WithConvSiLU()}

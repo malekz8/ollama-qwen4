@@ -31,6 +31,8 @@ var (
 // Model carries the validated architecture and tokenizer.
 type Model struct {
 	EmbedTokens nn.EmbeddingLayer
+	// ssdEmbed reads embedding rows from the blob (embed_store.go).
+	ssdEmbed    *ssdEmbedding
 	Layers      []*Layer
 	OutputMixer *hyperConnection
 	LMHead      nn.LinearLayer
@@ -108,7 +110,11 @@ func (m *Model) LoadWeights(tensors map[string]*mlx.Array) error {
 	normalizeMLXTensors(tensors)
 	linears := model.NewLinearFactory(tensors, m.quantGroup, m.quantBits, m.quantMode, m.tensorQuant)
 	var err error
-	m.EmbedTokens = model.MakeEmbeddingLayer(tensors, "model.language_model.embed_tokens", m.quantGroup, m.quantBits, m.quantMode, m.tensorQuant)
+	if m.ssdEmbed != nil {
+		m.EmbedTokens = m.ssdEmbed
+	} else {
+		m.EmbedTokens = model.MakeEmbeddingLayer(tensors, "model.language_model.embed_tokens", m.quantGroup, m.quantBits, m.quantMode, m.tensorQuant)
+	}
 	if m.EmbedTokens == nil {
 		return fmt.Errorf("missing embedding weight")
 	}
@@ -196,6 +202,7 @@ func (m *Model) Forward(b *batch.Batch, caches []cache.Layer) (*mlx.Array, *mlx.
 		embedding = m.Vision.ScatterMedia(embedding, b, 0)
 	}
 	hidden := expandStreams(embedding, m.Config)
+	splitMark(&splitTimes.Embed, hidden)
 	tokens := b.InputIDs.Dim(0) * b.InputIDs.Dim(1)
 	if m.experts != nil {
 		m.experts.beginForward(b.InputIDs.Dim(0), b.InputIDs.Dim(1))
@@ -212,6 +219,7 @@ func (m *Model) Forward(b *batch.Batch, caches []cache.Layer) (*mlx.Array, *mlx.
 				tokens = temporary
 			}
 			hidden = mlx.Add(hidden, layer.PLE.Forward(hidden, b, tokens, m.Config))
+			splitMark(&splitTimes.PLE, hidden)
 		}
 		var c, side cache.Layer
 		if len(caches) > 0 {
@@ -229,11 +237,15 @@ func (m *Model) Forward(b *batch.Batch, caches []cache.Layer) (*mlx.Array, *mlx.
 	}
 	multiHidden := hidden
 	hidden = m.OutputMixer.Reduce(multiHidden, m.Config)
+	splitMark(&splitTimes.Tail, hidden)
+	splitForwardDone()
 	return hidden, multiHidden
 }
 
 func (m *Model) Unembed(hidden *mlx.Array) *mlx.Array {
-	return m.LMHead.Forward(hidden)
+	logits := m.LMHead.Forward(hidden)
+	splitMark(&splitTimes.Head, logits)
+	return logits
 }
 
 func (m *Model) Tokenizer() *tokenizer.Tokenizer { return m.tok }
@@ -302,12 +314,16 @@ func (m *Model) loadLayer(linears model.LinearFactory, tensors map[string]*mlx.A
 
 func (l *Layer) Forward(x *mlx.Array, b *batch.Batch, c, side cache.Layer, ropePositions *mlx.Array, cfg *Config) *mlx.Array {
 	branch, state := l.AttentionConnection.Prepare(x, cfg)
+	splitMark(&splitTimes.AttnPrep, branch)
 	if l.Linear != nil {
 		branch = l.Linear.Forward(branch, b, c, cfg)
+		splitMark(&splitTimes.DeltaNet, branch)
 	} else {
 		branch = l.Attention.Forward(branch, b, c, side, ropePositions, cfg)
+		splitMark(&splitTimes.QSA, branch)
 	}
 	x = l.AttentionConnection.Inject(state, branch, cfg)
+	splitMark(&splitTimes.AttnInject, x)
 
 	if s := l.MoE.Slots; s != nil {
 		// The router look-ahead estimates the next layer's MoE input from
@@ -315,6 +331,10 @@ func (l *Layer) Forward(x *mlx.Array, b *batch.Batch, c, side cache.Layer, ropeP
 		s.cache.pf.setResidual(x)
 	}
 	branch, state = l.MLPConnection.Prepare(x, cfg)
+	splitMark(&splitTimes.MLPPrep, branch)
 	branch = l.MoE.Forward(branch, cfg)
-	return l.MLPConnection.Inject(state, branch, cfg)
+	splitMark(&splitTimes.Experts, branch)
+	x = l.MLPConnection.Inject(state, branch, cfg)
+	splitMark(&splitTimes.MLPInject, x)
+	return x
 }

@@ -175,6 +175,7 @@ type expertCache struct {
 	model   *Model
 
 	pf     *prefetcher // router look-ahead (expert_prefetch.go)
+	trace  *routeTrace // OLLAMA_QWEN4_ROUTE_TRACE (route_trace.go)
 	verify verifyState // speculative verify bookkeeping (expert_draft_rows.go)
 
 	clock    uint64
@@ -312,8 +313,9 @@ func (c *expertCache) attach(m *Model) error {
 		"renorm", c.cfg.Renorm, "readers", c.cfg.Readers, "read_chunk_kb", c.cfg.ReadChunkKB,
 		"direct_slots", c.cfg.DirectSlots, "overlap", c.cfg.Overlap, "skip_dropped", c.cfg.SkipDropped,
 		"prefetch", c.cfg.Prefetch.String(), "draft_rows", c.cfg.DraftRows.String(),
-		"slot_plan", c.cfg.SlotPlan.String(), "rebalance", c.cfg.Rebalance.String(), "slot_budget_mb", float64(budget)/1e6)
+		"slot_plan", c.cfg.SlotPlan.String(), "evict", c.cfg.Evict.String(), "rebalance", c.cfg.Rebalance.String(), "slot_budget_mb", float64(budget)/1e6)
 	c.rebal.reset(c)
+	c.openTrace()
 	return nil
 }
 
@@ -360,6 +362,12 @@ func (c *expertCache) logRequest() {
 	}
 	top, _ := c.requestLayerStats(d)
 	slog.Info("Qwen expert cache request", "stats", d, "layer_misses", top)
+	if c.trace != nil {
+		c.trace.flush()
+	}
+	if splitProfiling {
+		slog.Info("Qwen split profile (ms/token)", "stages", takeSplitProfile().logValue(d.Tokens))
+	}
 	c.markBoundary()
 }
 
@@ -484,6 +492,9 @@ func (c *expertCache) readAll(layer int, experts []int, dsts [][expertParts][]by
 func (c *expertCache) Close() {
 	c.closeOnce.Do(func() {
 		c.pf.settleAll()
+		if c.trace != nil {
+			c.trace.close()
+		}
 		c.store.Close()
 		c.scope.Close()
 	})

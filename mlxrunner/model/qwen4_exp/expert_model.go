@@ -24,7 +24,10 @@ func (m *Model) openModelExperts(root *model.Root) error {
 		}
 		blobs[layer.Name] = path
 	}
-	return m.enableExpertCache(cfg, m.expertStoreShape(), blobs)
+	if err := m.enableExpertCache(cfg, m.expertStoreShape(), blobs); err != nil {
+		return err
+	}
+	return m.enableSSDEmbedding(blobs)
 }
 
 func (m *Model) expertStoreShape() expertStoreShape {
@@ -80,5 +83,8 @@ func (m *Model) Close() {
 	if m.experts != nil {
 		slog.Info("Qwen expert cache totals", "stats", m.experts.Stats())
 		m.experts.Close()
+	}
+	if m.ssdEmbed != nil {
+		m.ssdEmbed.Close()
 	}
 }

@@ -278,6 +278,7 @@ func (s *expertSlots) reset() error {
 	c := s.cache
 	s.waitIdle()
 	clear(s.lastUse)
+	s.uses.reset()
 	var missing []int
 	for slot := range s.slots {
 		if s.slotExpert[slot] != slot {

@@ -51,7 +51,8 @@ type hostPLETable struct {
 }
 
 // SkippedTensorNames leaves the host-backed Engram tables and, with the SSD
-// expert cache, the main layers' routed expert banks unloaded.
+// expert cache, the main layers' routed expert banks and (OLLAMA_QWEN4_EMBED
+// ssd) the token embedding unloaded.
 func (m *Model) SkippedTensorNames() []string {
 	var names []string
 	for _, table := range m.hostPLE {
@@ -59,6 +60,9 @@ func (m *Model) SkippedTensorNames() []string {
 	}
 	if m.experts != nil {
 		names = append(names, m.experts.store.names...)
+	}
+	if m.ssdEmbed != nil {
+		names = append(names, m.ssdEmbed.names...)
 	}
 	return names
 }

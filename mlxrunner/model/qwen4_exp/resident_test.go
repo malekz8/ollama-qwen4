@@ -33,9 +33,16 @@ func TestResidentBytesSkipsBanksAndEngram(t *testing.T) {
 		tensor("model.layers.1.ple.ple_conv.weight", 20),
 	}
 	m := &manifest.Manifest{Layers: append([]manifest.Layer{config("Qwen4MoeForConditionalGeneration")}, tensors...)}
+	// The embedding is read from the SSD by default (OLLAMA_QWEN4_EMBED=ssd).
+	t.Setenv(envEmbed, "")
 	got, ok := ResidentBytes(m)
-	if want := int64(1000+300+50_000+20) + 2000e6 + defaultMLXCacheMB<<20; !ok || got != want {
+	if want := int64(300+50_000+20) + 2000e6 + defaultMLXCacheMB<<20; !ok || got != want {
 		t.Fatalf("ResidentBytes = %d, %v; want %d", got, ok, want)
+	}
+	t.Setenv(envEmbed, "ram")
+	got, ok = ResidentBytes(m)
+	if want := int64(1000+300+50_000+20) + 2000e6 + defaultMLXCacheMB<<20; !ok || got != want {
+		t.Fatalf("EMBED=ram: ResidentBytes = %d, %v; want %d", got, ok, want)
 	}
 	t.Setenv(envExpertMode, "resident")
 	if _, ok := ResidentBytes(m); ok {

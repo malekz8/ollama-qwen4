@@ -19,7 +19,8 @@ var mainExpertBank = regexp.MustCompile(`^model\.(language_model\.)?layers\.\d+\
 // ResidentBytes is what a Qwen 4 manifest occupies in memory when the SSD
 // expert cache is on: every tensor except the main layers' routed expert
 // banks (read from the blobs into a fixed slot budget) and the Engram
-// n-gram tables (read from host-mapped blobs, not wired), plus the slot
+// n-gram tables (read from host-mapped blobs, not wired) and, with
+// OLLAMA_QWEN4_EMBED=ssd, the token embedding (rows read on demand), plus the slot
 // budget and the MLX buffer-cache cap. ok is false when the manifest is not
 // a Qwen 4 checkpoint or the cache is off; the caller then keeps its own
 // estimate (all tensors).
@@ -37,9 +38,13 @@ func ResidentBytes(m *manifest.Manifest) (int64, bool) {
 	if err != nil || !enabled {
 		return 0, false
 	}
+	embedSSD, _ := embedFromSSD()
 	var resident int64
 	for _, layer := range m.TensorLayers() {
 		if mainExpertBank.MatchString(layer.Name) || strings.Contains(layer.Name, ".ple_embedding.ngram_embedding.") {
+			continue
+		}
+		if embedSSD && slices.Contains(embedBlobNames, layer.Name) {
 			continue
 		}
 		resident += layer.Size

@@ -15,6 +15,26 @@ type hyperConnection struct {
 	BlockInject  nn.LinearLayer
 	PackedInput  nn.LinearLayer
 	MixDownDim   int32
+	// CountBF16 is the stream count as a BF16 scalar, made once at load
+	// instead of a cast kernel per call (nil: cast per call).
+	CountBF16 *mlx.Array
+	// Eps is the norm epsilon as an array, made once at load.
+	Eps *mlx.Array
+}
+
+// count returns the stream count in dtype.
+func (h *hyperConnection) count(dtype mlx.DType, cfg *Config) *mlx.Array {
+	if h.CountBF16 != nil && dtype == mlx.DTypeBFloat16 {
+		return h.CountBF16
+	}
+	return mlx.NewScalarArray(float32(cfg.HCCount)).AsType(dtype)
+}
+
+// hoistConstants makes the per-call scalars once.
+func (h *hyperConnection) hoistConstants(cfg *Config) {
+	h.CountBF16 = mlx.NewScalarArray(float32(cfg.HCCount)).AsType(mlx.DTypeBFloat16)
+	h.Eps = mlx.NewScalarArray(cfg.RMSNormEps)
+	mlx.Eval(h.CountBF16, h.Eps)
 }
 
 type hyperConnectionState struct {
@@ -28,6 +48,9 @@ func loadHyperConnection(linears model.LinearFactory, tensors map[string]*mlx.Ar
 	var err error
 	if h.Norm, err = loadStreamNorm(tensors, prefix+".hc_norm", cfg); err != nil {
 		return nil, err
+	}
+	if fuseKernels {
+		h.hoistConstants(cfg)
 	}
 	if h.InputMixDown, err = requiredLinear(linears, prefix+".input_mix_weight_down"); err != nil {
 		return nil, err
@@ -130,7 +153,7 @@ func expandStreams(x *mlx.Array, cfg *Config) *mlx.Array {
 func (h *hyperConnection) Prepare(residual *mlx.Array, cfg *Config) (*mlx.Array, hyperConnectionState) {
 	dims := residual.Dims()
 	B, L := int32(dims[0]), int32(dims[1])
-	normed := h.Norm.Forward(residual, cfg.RMSNormEps)
+	normed := h.Norm.forward(residual, cfg.RMSNormEps, h.Eps)
 	var down, inject *mlx.Array
 	if h.PackedInput != nil {
 		packed := h.PackedInput.Forward(normed)
@@ -139,13 +162,11 @@ func (h *hyperConnection) Prepare(residual *mlx.Array, cfg *Config) (*mlx.Array,
 	} else {
 		down = h.InputMixDown.Forward(normed)
 	}
-	count := mlx.NewScalarArray(float32(cfg.HCCount)).AsType(down.DType())
-	mixHidden := hyperConnectionSiLU(down, count)
+	mixHidden := hyperConnectionSiLU(down, h.count(down.DType(), cfg))
 	mix := h.InputMixUp.Forward(mixHidden)
 	mix = mlx.Reshape(mix, B, L, cfg.HCCount, cfg.HiddenSize)
 	streams := mlx.Reshape(normed, B, L, cfg.HCCount, cfg.HiddenSize)
-	count = mlx.NewScalarArray(float32(cfg.HCCount)).AsType(streams.DType())
-	branch := hyperConnectionMix(streams, mix, count)
+	branch := hyperConnectionMix(streams, mix, h.count(streams.DType(), cfg))
 	return branch, hyperConnectionState{residual: residual, normed: normed, inject: inject}
 }
 
@@ -159,9 +180,8 @@ func (h *hyperConnection) Inject(state hyperConnectionState, branch *mlx.Array, 
 	if logits == nil {
 		logits = h.BlockInject.Forward(state.normed)
 	}
-	count := mlx.NewScalarArray(float32(cfg.HCCount)).AsType(logits.DType())
 	residual := mlx.Reshape(state.residual, B, L, cfg.HCCount, cfg.HiddenSize)
-	out := hyperConnectionInject(residual, branch, logits, count)[0]
+	out := hyperConnectionInject(residual, branch, logits, h.count(logits.DType(), cfg))[0]
 	return mlx.Reshape(out, B, L, cfg.HCCount*cfg.HiddenSize)
 }
 
@@ -202,13 +222,20 @@ var streamRMSNormFn = mlx.Compile(
 )
 
 func (n *streamRMSNorm) Forward(x *mlx.Array, eps float32) *mlx.Array {
+	return n.forward(x, eps, nil)
+}
+
+// forward is Forward with eps already an array (nil: made per call).
+func (n *streamRMSNorm) forward(x *mlx.Array, eps float32, epsArray *mlx.Array) *mlx.Array {
 	originalShape := x.Dims()
 	if originalShape[len(originalShape)-1] == n.Weight.Size() {
 		shape := append([]int(nil), originalShape[:len(originalShape)-1]...)
 		shape = append(shape, n.Weight.Dim(0), n.Weight.Dim(1))
 		x = x.Reshape(shape...)
 	}
-	epsArray := mlx.NewScalarArray(eps)
+	if epsArray == nil {
+		epsArray = mlx.NewScalarArray(eps)
+	}
 	normalized := streamRMSNormFn(x, n.Weight, epsArray)[0]
 	return normalized.Reshape(originalShape...)
 }

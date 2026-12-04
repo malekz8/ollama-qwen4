@@ -182,7 +182,7 @@ func (p *prefetcher) active() bool {
 
 // setResidual hands the look-ahead the running layer's residual.
 func (p *prefetcher) setResidual(x *mlx.Array) {
-	if p.active() {
+	if p.active() || p.c.trace != nil {
 		p.residual = x
 	}
 }
@@ -302,15 +302,7 @@ func (p *prefetcher) predict(s *expertSlots, scores *mlx.Array, rows int) {
 			victims = append(victims, slot)
 		}
 	}
-	slices.SortStableFunc(victims, func(a, b int) int {
-		if (ts.slotExpert[a] < 0) != (ts.slotExpert[b] < 0) {
-			if ts.slotExpert[a] < 0 {
-				return -1
-			}
-			return 1
-		}
-		return cmp.Compare(ts.lastUse[a], ts.lastUse[b])
-	})
+	slices.SortStableFunc(victims, ts.victimOrder)
 	n := min(len(want), len(victims))
 	parts := c.store.layers[t].parts
 	for i, x := range want[:n] {
