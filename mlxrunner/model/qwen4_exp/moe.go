@@ -14,6 +14,11 @@ type sparseMoE struct {
 	Down       *expertProjection
 	SharedGate nn.LinearLayer
 	Shared     *denseMLP
+
+	// Slots is set when GateUp and Down are slot banks of the SSD expert
+	// cache (expert_slots.go) holding only some of the layer's experts; the
+	// gathers then run on slot ids.
+	Slots *expertSlots
 }
 
 type denseMLP struct {
@@ -91,20 +96,25 @@ func (m *Model) loadExpertProjection(tensors map[string]*mlx.Array, base string)
 	return p, nil
 }
 
-func (m *Model) loadSparseMoE(linears model.LinearFactory, tensors map[string]*mlx.Array, prefix string) (*sparseMoE, error) {
+// loadSparseMoE loads one MoE block. cached leaves the routed banks to the
+// SSD expert cache, which attaches slot banks after the layers load.
+func (m *Model) loadSparseMoE(linears model.LinearFactory, tensors map[string]*mlx.Array, prefix string, cached bool) (*sparseMoE, error) {
 	moe := &sparseMoE{}
 	var err error
 	if moe.Gate, err = requiredLinear(linears, prefix+".gate"); err != nil {
 		return nil, err
 	}
-	if hasExpertBank(tensors, prefix+".experts.gate_up_proj") || !hasExpertBank(tensors, prefix+".experts.gate_proj") {
+	if cached {
+		// The banks stay in their blobs.
+	} else if hasExpertBank(tensors, prefix+".experts.gate_up_proj") || !hasExpertBank(tensors, prefix+".experts.gate_proj") {
 		if moe.GateUp, err = m.loadExpertProjection(tensors, prefix+".experts.gate_up_proj"); err != nil {
 			return nil, err
 		}
 	} else if moe.GateUp, err = m.loadSplitGateUp(tensors, prefix+".experts"); err != nil {
 		return nil, err
 	}
-	if moe.Down, err = m.loadExpertProjection(tensors, prefix+".experts.down_proj"); err != nil {
+	if cached {
+	} else if moe.Down, err = m.loadExpertProjection(tensors, prefix+".experts.down_proj"); err != nil {
 		return nil, err
 	}
 	if moe.SharedGate, err = requiredLinear(linears, prefix+".shared_expert_gate"); err != nil {
@@ -136,40 +146,72 @@ func loadExpertGlobalScale(tensors map[string]*mlx.Array, base string, experts i
 }
 
 func (m *sparseMoE) Forward(x *mlx.Array, cfg *Config) *mlx.Array {
+	indices, scores := m.route(x, cfg)
+	dims := x.Dims()
+	rows, topK := dims[0]*dims[1], int(cfg.NumExpertsPerTok)
+	xFlat := mlx.Reshape(x, int32(rows), cfg.HiddenSize)
+	indexFlat := mlx.Reshape(indices, int32(rows), int32(topK))
+	var down *mlx.Array
+	if m.Slots != nil {
+		down, scores = m.Slots.forward(m, xFlat, indexFlat, mlx.Reshape(scores, int32(rows), int32(topK)), cfg)
+	} else {
+		down = routeDown(m.GateUp, m.Down, xFlat, indexFlat, rows >= 64)
+	}
+	return m.weightRoutes(x, down, scores, cfg)
+}
+
+// route is the router: softmax over the experts, the top-k by probability
+// (argpartition, unordered) and the chosen probabilities renormalized, as
+// indices and scores [B, L, topK].
+func (m *sparseMoE) route(x *mlx.Array, cfg *Config) (indices, scores *mlx.Array) {
+	topK := int(cfg.NumExpertsPerTok)
+	probs := mlx.SoftmaxAxis(m.Gate.Forward(x), -1, true)
+	indices = mlx.Argpartition(mlx.Neg(probs), topK-1, -1)
+	indices = indices.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(0, topK))
+	scores = mlx.TakeAlongAxis(probs, indices, -1)
+	scores = mlx.Div(scores, mlx.Sum(scores, -1, true))
+	return indices, scores
+}
+
+// routeDown runs the routed experts of xFlat [rows, H] on the banks' experts
+// indices [rows, topK] and returns their down projections [rows, topK, H]
+// in routing order, unweighted. sorted takes the sorted gather: the routes
+// are permuted by expert and MLX may run gather_qmm_rhs (when there are at
+// least four routes per bank matrix); otherwise each route runs the qmv
+// kernel. Each route's output depends only on its row and expert, so a
+// subset of routes computed by the same kernel gives the same values.
+func routeDown(gateUp, downBank *expertProjection, xFlat, indices *mlx.Array, sorted bool) *mlx.Array {
+	rows, topK, hidden := int32(indices.Dim(0)), int32(indices.Dim(1)), int32(xFlat.Dim(1))
+	x := mlx.Reshape(xFlat, rows, 1, 1, hidden)
+	var inverse *mlx.Array
+	if sorted {
+		all := mlx.Flatten(indices)
+		order := mlx.Argsort(all, 0)
+		inverse = mlx.Argsort(order, 0)
+		x = mlx.ExpandDims(mlx.Take(mlx.Squeeze(x, 1), mlx.FloorDivideScalar(order, topK), 0), 1)
+		indices = mlx.Reshape(mlx.Take(all, order, 0), rows*topK, 1)
+	}
+
+	paired := gateUp.Forward(x, indices, sorted)
+	mid := paired.Dim(-1) / 2
+	gate := paired.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(), mlx.Slice(0, mid))
+	up := paired.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(), mlx.Slice(mid, mlx.End))
+	hiddenAct := mlx.SwiGLU(gate, up)
+	down := downBank.Forward(hiddenAct, indices, sorted)
+	if sorted {
+		return mlx.Reshape(mlx.Take(mlx.Squeeze(mlx.Squeeze(down, 2), 1), inverse, 0), rows, topK, hidden)
+	}
+	return mlx.Squeeze(down, 2)
+}
+
+// weightRoutes sums each token's route outputs down [rows, topK, H] by its
+// routing scores and adds the gated shared expert.
+func (m *sparseMoE) weightRoutes(x, down, scores *mlx.Array, cfg *Config) *mlx.Array {
 	dims := x.Dims()
 	B, L := int32(dims[0]), int32(dims[1])
 	topK := cfg.NumExpertsPerTok
-
-	probs := mlx.SoftmaxAxis(m.Gate.Forward(x), -1, true)
-	indices := mlx.Argpartition(mlx.Neg(probs), int(topK)-1, -1)
-	indices = indices.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(0, int(topK)))
-	scores := mlx.TakeAlongAxis(probs, indices, -1)
-	scores = mlx.Div(scores, mlx.Sum(scores, -1, true))
-
-	xFlat := mlx.Reshape(mlx.ExpandDims(mlx.ExpandDims(x, -2), -2), B*L, 1, 1, cfg.HiddenSize)
-	indexFlat := mlx.Reshape(indices, B*L, topK)
-	doSort := B*L >= 64
-	var inverse *mlx.Array
-	if doSort {
-		all := mlx.Flatten(indexFlat)
-		order := mlx.Argsort(all, 0)
-		inverse = mlx.Argsort(order, 0)
-		xFlat = mlx.ExpandDims(mlx.Take(mlx.Squeeze(xFlat, 1), mlx.FloorDivideScalar(order, topK), 0), 1)
-		indexFlat = mlx.Reshape(mlx.Take(all, order, 0), B*L*topK, 1)
-	}
-
-	gateUp := m.GateUp.Forward(xFlat, indexFlat, doSort)
-	mid := gateUp.Dim(-1) / 2
-	gate := gateUp.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(), mlx.Slice(0, mid))
-	up := gateUp.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(), mlx.Slice(mid, mlx.End))
-	hidden := mlx.SwiGLU(gate, up)
-	down := m.Down.Forward(hidden, indexFlat, doSort)
-	if doSort {
-		down = mlx.Reshape(mlx.Take(mlx.Squeeze(mlx.Squeeze(down, 2), 1), inverse, 0), B*L, topK, cfg.HiddenSize)
-	} else {
-		down = mlx.Squeeze(down, 2)
-	}
 	differentiated := mlx.Reshape(down, B, L, topK, cfg.HiddenSize)
+	scores = mlx.Reshape(scores, B, L, topK)
 	out := mlx.Sum(mlx.Mul(differentiated, mlx.ExpandDims(scores, -1)), 2, false)
 
 	shared := m.Shared.Forward(x)

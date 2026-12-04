@@ -91,7 +91,7 @@ func TestSparseMoESplitGateUpFiveBit(t *testing.T) {
 		}
 		m := &Model{Config: &Config{HiddenSize: hidden, NumExpertsPerTok: 2}, tensorQuant: quant}
 		m.quantGroup, m.quantBits, m.quantMode = group, 4, "affine"
-		moe, err := m.loadSparseMoE(model.NewLinearFactory(tensors, group, 4, "affine", quant), tensors, prefix)
+		moe, err := m.loadSparseMoE(model.NewLinearFactory(tensors, group, 4, "affine", quant), tensors, prefix, false)
 		if err != nil {
 			t.Fatal(err)
 		}

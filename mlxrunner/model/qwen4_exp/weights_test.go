@@ -58,7 +58,7 @@ func TestSparseMoEGlobalScales(t *testing.T) {
 				}
 				m := &Model{Config: &Config{HiddenSize: hidden, NumExpertsPerTok: 2}}
 				m.quantGroup, m.quantBits, m.quantMode = 16, 4, "nvfp4"
-				moe, err := m.loadSparseMoE(model.NewLinearFactory(tensors, 16, 4, "nvfp4", nil), tensors, tc.prefix)
+				moe, err := m.loadSparseMoE(model.NewLinearFactory(tensors, 16, 4, "nvfp4", nil), tensors, tc.prefix, false)
 				if err != nil {
 					t.Fatal(err)
 				}

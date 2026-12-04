@@ -46,6 +46,10 @@ type Model struct {
 	configData  []byte
 	hostPLE     map[string]*hostPLETable
 	numCaches   int
+
+	// experts is the SSD expert cache of the main layers' routed banks, nil
+	// when every expert is resident (OLLAMA_QWEN4_EXPERT_MODE=resident).
+	experts *expertCache
 }
 
 // NewModel validates the publisher config before constructing runtime state.
@@ -260,7 +264,7 @@ func (m *Model) loadLayer(linears model.LinearFactory, tensors map[string]*mlx.A
 	} else if l.Attention, err = loadFullAttention(linears, tensors, prefix+".self_attn", m.RMSNormEps); err != nil {
 		return nil, err
 	}
-	if l.MoE, err = m.loadSparseMoE(linears, tensors, prefix+".mlp"); err != nil {
+	if l.MoE, err = m.loadSparseMoE(linears, tensors, prefix+".mlp", m.experts != nil && layer >= 0); err != nil {
 		return nil, err
 	}
 
