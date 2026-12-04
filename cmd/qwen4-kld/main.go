@@ -52,10 +52,10 @@ import (
 )
 
 type options struct {
-	model, text, out, ref, policies, lenient    string
-	ctx, prefill, prefillChunk, topK, maxTokens int
-	budgetMB, scratchMB, temp, bf16KLD          float64
-	dryRun                                      bool
+	model, text, out, ref, policies, lenient     string
+	ctx, prefill, prefillChunk, topK, maxTokens  int
+	budgetMB, scratchMB, temp, bf16KLD, marginGB float64
+	dryRun                                       bool
 }
 
 func main() {
@@ -75,6 +75,7 @@ func main() {
 	flag.StringVar(&o.out, "out", "runs/qwen4/kld", "output directory (results.jsonl, reference file)")
 	flag.StringVar(&o.ref, "ref", "", "reference file (default <out>/ref.bin); reused when it matches the tokens and settings")
 	flag.Float64Var(&o.scratchMB, "scratch-mb", 800, "RAM gate: MLX scratch and load-time buffers")
+	flag.Float64Var(&o.marginGB, "margin-gb", marginGate/1e9, "RAM gate: reclaimable memory that must stay free, GB")
 	flag.BoolVar(&o.dryRun, "dry-run", false, "check the RAM gate and the inputs, do not load the weights")
 	flag.Parse()
 	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo})))
@@ -286,7 +287,7 @@ func ramGate(o options, tf *qwen4_exp.TeacherForced, ctx, block int) (gate, erro
 	mtp = max(mtp, int64(mtpFloor))
 	g := gate{
 		fixed: dense + mtp, budget: tf.BudgetBytes(), mlxCache: tf.MLXCacheBytes(), kv: tf.KVBytes(ctx + block),
-		scratch: int64(o.scratchMB * 1e6), margin: int64(marginGate),
+		scratch: int64(o.scratchMB * 1e6), margin: int64(o.marginGB * 1e9),
 	}
 	var err error
 	if g.reclaimable, err = reclaimableBytes(); err != nil {
