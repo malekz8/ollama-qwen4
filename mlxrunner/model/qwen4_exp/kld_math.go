@@ -1,0 +1,153 @@
+package qwen4_exp
+
+import "math"
+
+// KL math of the KLD tool (cmd/qwen4-kld).
+//
+// Top-K support plus a tail bucket. The reference keeps, per position, the
+// exact model's K most likely tokens S and their log-probabilities; every
+// distribution is compared on S plus one bucket holding the rest of the
+// vocabulary:
+//
+//	KL(p || q) ~ sum_{i in S} p_i log(p_i / q_i) + p_tail log(p_tail / q_tail)
+//
+// By the log-sum inequality this is a lower bound of the full-vocabulary KL
+// and equals it when K is the vocabulary (inkling-kld's method).
+
+// bucketKL is the top-K-plus-tail KL from reference log-probabilities lp
+// (on S) to model probabilities q (on S, same order). Both tails are one
+// minus the mass on S; a model probability of 0 counts as 1e-30.
+func bucketKL(lp []float64, q []float64) float64 {
+	var kl, pMass, qMass float64
+	for j, l := range lp {
+		p := math.Exp(l)
+		kl += p * (l - math.Log(max(q[j], 1e-30)))
+		pMass += p
+		qMass += q[j]
+	}
+	if pt := 1 - pMass; pt > 1e-9 {
+		kl += pt * (math.Log(pt) - math.Log(max(1-qMass, 1e-30)))
+	}
+	return max(kl, 0)
+}
+
+// refKLD is inkling-kld's KL(exact || policy) at temperature 1 from the
+// stored float32 log-probabilities: identical distributions give exactly 0.
+func refKLD(rec *refRecord, lq []float32) float64 {
+	var kld, pMass, qMass float64
+	for j, lpv := range rec.lps {
+		p := math.Exp(float64(lpv))
+		kld += p * (float64(lpv) - float64(lq[j]))
+		pMass += p
+		qMass += math.Exp(float64(lq[j]))
+	}
+	if pt := 1 - pMass; pt > 1e-9 {
+		kld += pt * (math.Log(pt) - math.Log(max(1-qMass, 1e-30)))
+	}
+	return max(kld, 0)
+}
+
+// Lenient speculative acceptance, the one-token output distribution.
+//
+// mlxrunner's verify step (speculate.go acceptDrafts) with one draft token,
+// sampled decoding at temperature T, no penalties, top_k/top_p off:
+//
+//   - the draft d is drawn from q, the draft head's distribution after the
+//     same sampler transforms as the target (softmax of its logits / T);
+//   - it is accepted when Bernoulli(min(1, p(d)/q(d))) says so
+//     (sampleAcceptedMask) OR, with OLLAMA_SPEC_LENIENT=delta > 0, when
+//     p(d) >= delta * max_x p(x) (lenientMask compares log p_T scores:
+//     best - chosen <= -log delta). The two masks are OR-ed;
+//   - on rejection the token comes from the residual norm(max(0, p - q))
+//     (Distribution.ResidualAgainst), whichever rule rejected.
+//
+// The induced output distribution is therefore
+//
+//	p'(x) = q(x) a(x) + R r(x),   a(x) = 1 if lenient(x) else min(1, p(x)/q(x)),
+//	R = sum_d q(d) (1 - a(d)),    r = max(0, p - q) / sum max(0, p - q).
+//
+// Delta 0 means lenient off (the runner's OLLAMA_SPEC_LENIENT=0): then
+// q a = min(p, q) and R = sum max(0, q - p) = sum max(0, p - q), so p' = p
+// (standard speculative sampling is lossless).
+
+// inducedDist writes p' for target p and draft q (full distributions over
+// the same tokens) into out and returns the acceptance probability
+// sum_d q(d) a(d).
+func inducedDist(p, q []float32, delta float64, out []float64) (accept float64) {
+	var maxP float64
+	for _, v := range p {
+		maxP = max(maxP, float64(v))
+	}
+	lenient := delta > 0
+	threshold := delta * maxP
+	var rejected, resid float64
+	for x := range p {
+		px, qx := float64(p[x]), float64(q[x])
+		var a float64
+		switch {
+		case lenient && px >= threshold:
+			a = 1
+		case qx > 0:
+			a = min(1, px/qx)
+		}
+		out[x] = qx * a
+		accept += qx * a
+		rejected += qx * (1 - a)
+		resid += max(0, px-qx)
+	}
+	if rejected <= 0 {
+		return accept
+	}
+	if resid <= 0 {
+		// p == q up to rounding: nothing to reject in exact arithmetic; keep
+		// the mass on p rather than lose it.
+		for x := range p {
+			out[x] += rejected * float64(p[x])
+		}
+		return accept
+	}
+	scale := rejected / resid
+	for x := range p {
+		if d := float64(p[x]) - float64(q[x]); d > 0 {
+			out[x] += scale * d
+		}
+	}
+	return accept
+}
+
+// lenientScore holds one position's lenient results: KL from the exact
+// model at temperature T to the policy itself and to its induced output
+// distribution at each delta, and each delta's acceptance probability.
+type lenientScore struct {
+	klT    float64
+	kl     []float64
+	accept []float64
+}
+
+// scoreLenient computes a position's lenient KLs from the reference record
+// at temperature t (its log-probabilities on S rescaled: lp/t - lseT) to the
+// policy's target p and draft q at temperature t (full distributions; q nil
+// when the position has no draft, then p' = p). buf is scratch of p's size.
+func scoreLenient(rec *refRecord, t float64, p, q []float32, deltas []float64, buf []float64) lenientScore {
+	lp := make([]float64, len(rec.ids))
+	for j, l := range rec.lps {
+		lp[j] = float64(l)/t - float64(rec.lseT)
+	}
+	onS := make([]float64, len(rec.ids))
+	for j, id := range rec.ids {
+		onS[j] = float64(p[id])
+	}
+	s := lenientScore{klT: bucketKL(lp, onS), kl: make([]float64, len(deltas)), accept: make([]float64, len(deltas))}
+	for i, delta := range deltas {
+		if q == nil {
+			s.kl[i] = s.klT
+			continue
+		}
+		s.accept[i] = inducedDist(p, q, delta, buf)
+		for j, id := range rec.ids {
+			onS[j] = buf[id]
+		}
+		s.kl[i] = bucketKL(lp, onS)
+	}
+	return s
+}
