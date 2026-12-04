@@ -16,7 +16,10 @@
 // Policies (-policies, comma-separated) are OLLAMA_QWEN4_* settings joined
 // by '+': exact, thr:0.08, thr:0.12+prefetch:off, thr:0.08+block:2 (verify
 // forwards of 3 rows, all drafts accepted, the draft-row policy on rows
-// 1..2: kld_all / kld_kept), ... (see qwen4_exp.ParsePolicy).
+// 1..2: kld_all / kld_kept), ... (see qwen4_exp.ParsePolicy). Slot plans:
+// thr:0.03+plan:l0-5=2;l30-39=0.5 (';' between plan items),
+// thr:0.03+plan:runs/qwen4/plan.json, thr:0.03+plan:auto:<layer-stats>;
+// thr:0.03+rebalance:8 moves slots at window boundaries.
 //
 // -lenient 0,0.05,0.1 runs the MTP head teacher-forced at depth 1 and
 // reports KL(exact_T || p') where p' is the one-token output distribution
