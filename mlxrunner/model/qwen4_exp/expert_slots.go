@@ -22,6 +22,10 @@ type expertSlots struct {
 	resident   int
 	recency    recency   // LRU order of needed experts (expert_layer_stats.go)
 	uses       useCounts // decayed use counts (OLLAMA_QWEN4_EVICT=lfu)
+	// afterSync (set by sparseMoE.Forward for one visit) queues GPU work
+	// that does not depend on the routing right after the routing read, so
+	// it runs while the visit's host work and SSD reads proceed.
+	afterSync func()
 
 	// marker is the last expert output built from the bank. Slot writes
 	// wait for it and then synchronize the stream: no queued or running
@@ -124,6 +128,9 @@ func (s *expertSlots) forward(m *sparseMoE, xFlat, indices, scores *mlx.Array, c
 	}
 	mlx.Eval(evals...)
 	defer c.hostDone(c.syncDone(syncStart))
+	if s.afterSync != nil {
+		s.afterSync()
+	}
 	ids, w := idArray.Ints(), weightArray.Floats()
 	// Prefetch reads into this bank become resident (or are cancelled)
 	// before the visit looks at its slots; the next layer's reads are

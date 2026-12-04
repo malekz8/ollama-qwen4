@@ -159,13 +159,22 @@ func (m *sparseMoE) Forward(x *mlx.Array, cfg *Config) *mlx.Array {
 	rows, topK := dims[0]*dims[1], int(cfg.NumExpertsPerTok)
 	xFlat := mlx.Reshape(x, int32(rows), cfg.HiddenSize)
 	indexFlat := mlx.Reshape(indices, int32(rows), int32(topK))
-	var down *mlx.Array
+	var down, shared *mlx.Array
 	if m.Slots != nil {
+		if fuseKernels {
+			// The shared expert does not depend on the routing: queue it
+			// right after the routing read, ahead of the visit's reads.
+			m.Slots.afterSync = func() {
+				shared = m.sharedExpert(x)
+				mlx.AsyncEval(shared)
+			}
+		}
 		down, scores = m.Slots.forward(m, xFlat, indexFlat, mlx.Reshape(scores, int32(rows), int32(topK)), cfg)
+		m.Slots.afterSync = nil
 	} else {
 		down = routeDown(m.GateUp, m.Down, xFlat, indexFlat, rows >= 64)
 	}
-	return m.weightRoutes(x, down, scores, cfg)
+	return m.weightRoutes(x, down, scores, shared, cfg)
 }
 
 // route is the router: softmax over the experts, the top-k by probability
@@ -213,8 +222,9 @@ func routeDown(gateUp, downBank *expertProjection, xFlat, indices *mlx.Array, so
 }
 
 // weightRoutes sums each token's route outputs down [rows, topK, H] by its
-// routing scores and adds the gated shared expert.
-func (m *sparseMoE) weightRoutes(x, down, scores *mlx.Array, cfg *Config) *mlx.Array {
+// routing scores and adds the gated shared expert (shared, or computed here
+// when nil).
+func (m *sparseMoE) weightRoutes(x, down, scores, shared *mlx.Array, cfg *Config) *mlx.Array {
 	dims := x.Dims()
 	B, L := int32(dims[0]), int32(dims[1])
 	topK := cfg.NumExpertsPerTok
@@ -222,16 +232,21 @@ func (m *sparseMoE) weightRoutes(x, down, scores *mlx.Array, cfg *Config) *mlx.A
 	scores = mlx.Reshape(scores, B, L, topK)
 	out := mlx.Sum(mlx.Mul(differentiated, mlx.ExpandDims(scores, -1)), 2, false)
 
-	var shared *mlx.Array
-	if m.SharedIn != nil && fuseKernels && int(B*L) <= mergedRowsMax {
-		p := m.SharedIn.forward(x)
-		shared = m.Shared.DownProj.Forward(mlx.SwiGLU(p[0], p[1]))
-		shared = mlx.Mul(shared, mlx.Sigmoid(p[2]))
-	} else {
-		shared = m.Shared.Forward(x)
-		shared = mlx.Mul(shared, mlx.Sigmoid(m.SharedGate.Forward(x)))
+	if shared == nil {
+		shared = m.sharedExpert(x)
 	}
 	return mlx.Add(out, shared)
+}
+
+// sharedExpert is the gated shared expert of x [B, L, H].
+func (m *sparseMoE) sharedExpert(x *mlx.Array) *mlx.Array {
+	if m.SharedIn != nil && fuseKernels && x.Dim(0)*x.Dim(1) <= mergedRowsMax {
+		p := m.SharedIn.forward(x)
+		shared := m.Shared.DownProj.Forward(mlx.SwiGLU(p[0], p[1]))
+		return mlx.Mul(shared, mlx.Sigmoid(p[2]))
+	}
+	shared := m.Shared.Forward(x)
+	return mlx.Mul(shared, mlx.Sigmoid(m.SharedGate.Forward(x)))
 }
 
 func hasExpertBank(tensors map[string]*mlx.Array, base string) bool {
