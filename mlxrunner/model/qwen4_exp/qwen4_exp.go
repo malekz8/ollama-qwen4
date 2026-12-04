@@ -86,7 +86,7 @@ func NewModel(root *model.Root) (model.Model, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open host-backed PLE: %w", err)
 	}
-	return &Model{
+	m := &Model{
 		Config:      &cfg,
 		Layers:      make([]*Layer, cfg.NumHiddenLayers),
 		tok:         tok,
@@ -96,7 +96,12 @@ func NewModel(root *model.Root) (model.Model, error) {
 		tensorQuant: normalizeMLXTensorQuant(root.AllTensorQuant()),
 		configData:  configData,
 		hostPLE:     hostPLE,
-	}, nil
+	}
+	if err := m.openModelExperts(root); err != nil {
+		closeHostPLETables(hostPLE)
+		return nil, fmt.Errorf("open Qwen expert cache: %w", err)
+	}
+	return m, nil
 }
 
 func (m *Model) LoadWeights(tensors map[string]*mlx.Array) error {
@@ -128,6 +133,11 @@ func (m *Model) LoadWeights(tensors map[string]*mlx.Array) error {
 		if layer.PLE != nil {
 			layer.pleCache = m.numCaches
 			m.numCaches++
+		}
+	}
+	if m.experts != nil {
+		if err := m.experts.attach(m); err != nil {
+			return fmt.Errorf("attach expert cache: %w", err)
 		}
 	}
 	if m.MTP, err = m.loadMTP(linears, tensors); err != nil {
@@ -186,6 +196,10 @@ func (m *Model) Forward(b *batch.Batch, caches []cache.Layer) (*mlx.Array, *mlx.
 		embedding = m.Vision.ScatterMedia(embedding, b, 0)
 	}
 	hidden := expandStreams(embedding, m.Config)
+	tokens := b.InputIDs.Dim(0) * b.InputIDs.Dim(1)
+	if m.experts != nil {
+		m.experts.beginForward(b.InputIDs.Dim(1))
+	}
 
 	for i, layer := range m.Layers {
 		if layer.PLE != nil {
@@ -206,7 +220,12 @@ func (m *Model) Forward(b *batch.Batch, caches []cache.Layer) (*mlx.Array, *mlx.
 				side = caches[layer.indexerCache]
 			}
 		}
-		hidden = layer.Forward(hidden, b, c, side, ropePositions, m.Config)
+		hidden = m.layerScope(func() *mlx.Array {
+			return layer.Forward(hidden, b, c, side, ropePositions, m.Config)
+		})
+	}
+	if m.experts != nil {
+		hidden = m.experts.endForward(hidden, tokens)
 	}
 	multiHidden := hidden
 	hidden = m.OutputMixer.Reduce(multiHidden, m.Config)

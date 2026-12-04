@@ -120,3 +120,69 @@ func (f *expertFixture) input(tokens int, seed uint64) *mlx.Array {
 	}
 	return mlx.FromValues(v, 1, tokens, f.hidden).AsType(mlx.DTypeBFloat16)
 }
+
+// model builds a MoE-only Model over the fixture's layers: resident when
+// cache is nil, else with the given cache config (its banks skipped at load).
+func (f *expertFixture) model(t *mlxtest.T, cfg *expertCacheConfig) *Model {
+	t.Helper()
+	m := &Model{Config: f.config(), tensorQuant: f.quant, quantGroup: fixtureGroup, quantBits: 4, quantMode: "affine"}
+	m.Layers = make([]*Layer, f.layers)
+	if cfg != nil {
+		if err := m.enableExpertCache(*cfg, f.shape(), f.blobs); err != nil {
+			t.Fatal(err)
+		}
+		m.experts.checkInPlace = true
+	}
+	skipped := map[string]bool{}
+	for _, n := range m.SkippedTensorNames() {
+		skipped[normalizeMLXName(n)] = true
+	}
+	tensors := map[string]*mlx.Array{}
+	for name, a := range f.tensors {
+		base := name
+		for _, suffix := range []string{"_scale", "_qbias"} {
+			if len(name) > len(suffix) && name[len(name)-len(suffix):] == suffix {
+				base = name[:len(name)-len(suffix)]
+			}
+		}
+		if !skipped[base] {
+			tensors[name] = a
+		}
+	}
+	linears := model.NewLinearFactory(tensors, fixtureGroup, 4, "affine", f.quant)
+	for l := range f.layers {
+		moe, err := m.loadSparseMoE(linears, tensors, fmt.Sprintf("model.language_model.layers.%d.mlp", l), cfg != nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m.Layers[l] = &Layer{MoE: moe}
+	}
+	if m.experts != nil {
+		if err := m.experts.attach(m); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if n := m.experts.bankCopies; n != 0 {
+				t.Errorf("%d slot writes copied their bank instead of updating it in place", n)
+			}
+			m.Close()
+		})
+	}
+	return m
+}
+
+// forward runs x [1, L, H] through every layer with a residual, the way the
+// model's forward visits them (begin/endForward, one scope per layer).
+func (f *expertFixture) forward(m *Model, x *mlx.Array) *mlx.Array {
+	tokens := x.Dim(1)
+	if m.experts != nil {
+		m.experts.beginForward(tokens)
+	}
+	for _, layer := range m.Layers {
+		x = m.layerScope(func() *mlx.Array { return mlx.Add(x, layer.MoE.Forward(x, m.Config)) })
+	}
+	if m.experts != nil {
+		x = m.experts.endForward(x, tokens)
+	}
+	return x
+}

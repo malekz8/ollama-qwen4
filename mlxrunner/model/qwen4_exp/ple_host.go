@@ -50,10 +50,15 @@ type hostPLETable struct {
 	skipped []string
 }
 
+// SkippedTensorNames leaves the host-backed Engram tables and, with the SSD
+// expert cache, the main layers' routed expert banks unloaded.
 func (m *Model) SkippedTensorNames() []string {
 	var names []string
 	for _, table := range m.hostPLE {
 		names = append(names, table.skipped...)
+	}
+	if m.experts != nil {
+		names = append(names, m.experts.store.names...)
 	}
 	return names
 }
