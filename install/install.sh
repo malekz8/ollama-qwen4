@@ -10,7 +10,8 @@
 # (a number or auto[:MIN-MAX]) CTX=32768 KV=tiered WEB=duckduckgo|ollama|off NVFP4=act|weight
 # VISITS=<per-visit taus, e.g. v0-5=0.16+v42-47=0.12> TILE=1|8 (decode projection tile). LORA=name=path
 # (runtime LoRA; requests opt in with options.adapter=name), LORA=off removes it. LENIENT=<delta> (lenient draft
-# acceptance) MLXCACHE=<MB> (MLX buffer cache cap) PREFETCH_MB=<MB> (prefetch pool) QMV=on. A re-run keeps the
+# acceptance) MLXCACHE=<MB> (MLX buffer cache cap) PREFETCH_MB=<MB> (prefetch pool) QMV=on. Qwen 4:
+# QWEN4_BUDGET_MB (2750) QWEN4_PREFETCH_N (4) QWEN4_MLX_CACHE_MB (256). A re-run keeps the
 # installed service's values for the options you do not pass.
 set -euo pipefail
 repo="${0:A:h:h}"
@@ -33,6 +34,11 @@ lenient="${LENIENT-$(installed OLLAMA_SPEC_LENIENT)}"   # lenient draft acceptan
 mlxcache="${MLXCACHE-$(installed OLLAMA_INKLING_MLX_CACHE_MB)}"   # MLX buffer cache cap in MB (default 512)
 pfmb="${PREFETCH_MB-$(installed OLLAMA_INKLING_PREFETCH_MB)}"   # prefetch staging pool in MB (default 128)
 qmv="${QMV-$(installed OLLAMA_INKLING_NVFP4_QMV)}"   # on: custom NVFP4 gather QMV (bit-identical)
+# Qwen 4 (qwen4_exp, SSD experts): slot budget, look-ahead prefetch width, MLX cache cap. Defaults = the
+# GSM8K-gated 2026-12-04 settings (threshold mode 0.08 is the package default).
+q4budget="${QWEN4_BUDGET_MB:-$(installed OLLAMA_QWEN4_EXPERT_BUDGET_MB)}"; q4budget="${q4budget:-2750}"
+q4pfn="${QWEN4_PREFETCH_N:-$(installed OLLAMA_QWEN4_PREFETCH_N)}"; q4pfn="${q4pfn:-4}"
+q4cache="${QWEN4_MLX_CACHE_MB:-$(installed OLLAMA_QWEN4_MLX_CACHE_MB)}"; q4cache="${q4cache:-256}"
 lora="${LORA-$(installed OLLAMA_INKLING_LORA)}"   # name=path of a runtime LoRA GGUF (pi=~/models/.../pi-lora-F16.gguf), off = none
 [[ "$lora" == off ]] && lora=""
 
@@ -78,6 +84,9 @@ $([[ -n "$mlxcache" ]] && echo "    <key>OLLAMA_INKLING_MLX_CACHE_MB</key><strin
 $([[ -n "$pfmb" ]] && echo "    <key>OLLAMA_INKLING_PREFETCH_MB</key><string>$pfmb</string>")
 $([[ -n "$qmv" ]] && echo "    <key>OLLAMA_INKLING_NVFP4_QMV</key><string>$qmv</string>")
 $([[ -n "$lora" ]] && echo "    <key>OLLAMA_INKLING_LORA</key><string>$lora</string>")
+    <key>OLLAMA_QWEN4_EXPERT_BUDGET_MB</key><string>$q4budget</string>
+    <key>OLLAMA_QWEN4_PREFETCH_N</key><string>$q4pfn</string>
+    <key>OLLAMA_QWEN4_MLX_CACHE_MB</key><string>$q4cache</string>
   </dict>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
