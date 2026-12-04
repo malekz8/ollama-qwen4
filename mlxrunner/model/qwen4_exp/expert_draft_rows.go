@@ -3,7 +3,6 @@ package qwen4_exp
 import (
 	"fmt"
 	"math"
-	"os"
 	"strconv"
 	"strings"
 )
@@ -97,8 +96,8 @@ func parseDraftRowPolicy(tau, rough, share string) (draftRowPolicy, error) {
 	return p, nil
 }
 
-func draftRowPolicyFromEnv() (draftRowPolicy, error) {
-	return parseDraftRowPolicy(os.Getenv(envDraftTau), os.Getenv(envDraftRough), os.Getenv(envDraftShare))
+func draftRowPolicyFrom(getenv func(string) string) (draftRowPolicy, error) {
+	return parseDraftRowPolicy(getenv(envDraftTau), getenv(envDraftRough), getenv(envDraftShare))
 }
 
 // verifyState is one verify forward's per-row bookkeeping.

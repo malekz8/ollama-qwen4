@@ -118,25 +118,31 @@ func defaultExpertCacheConfig() expertCacheConfig {
 // loadExpertCacheConfig reads the cache settings. enabled is false in
 // resident mode.
 func loadExpertCacheConfig() (cfg expertCacheConfig, enabled bool, err error) {
+	return loadExpertCacheConfigFrom(os.Getenv)
+}
+
+// loadExpertCacheConfigFrom reads the cache settings through getenv
+// (cmd/qwen4-kld validates its policies' settings without the process env).
+func loadExpertCacheConfigFrom(getenv func(string) string) (cfg expertCacheConfig, enabled bool, err error) {
 	cfg = defaultExpertCacheConfig()
-	if cfg.Mode, err = parseExpertMode(os.Getenv(envExpertMode)); err != nil {
+	if cfg.Mode, err = parseExpertMode(getenv(envExpertMode)); err != nil {
 		return cfg, false, err
 	}
-	if v := os.Getenv(envMLXCacheMB); v != "" {
+	if v := getenv(envMLXCacheMB); v != "" {
 		n, err := strconv.Atoi(v)
 		if err != nil || n < 0 {
 			return cfg, false, fmt.Errorf("%s=%q: want megabytes >= 0", envMLXCacheMB, v)
 		}
 		cfg.MLXCacheMB = n
 	}
-	budget := os.Getenv(envExpertBudget)
+	budget := getenv(envExpertBudget)
 	if budget == "" {
 		budget = defaultExpertBudget
 	}
 	if cfg.BudgetBytes, cfg.AutoBudget, err = parseBudget(budget, int64(cfg.MLXCacheMB)<<20); err != nil {
 		return cfg, false, err
 	}
-	if v := os.Getenv(envExpertTau); v != "" {
+	if v := getenv(envExpertTau); v != "" {
 		tau, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
 		if err != nil || math.IsNaN(tau) || tau < 0 {
 			return cfg, false, fmt.Errorf("%s=%q: want a number >= 0", envExpertTau, v)
@@ -152,7 +158,7 @@ func loadExpertCacheConfig() (cfg expertCacheConfig, enabled bool, err error) {
 		{envOverlap, &cfg.Overlap},
 		{envSkipDropped, &cfg.SkipDropped},
 	} {
-		switch v := strings.ToLower(strings.TrimSpace(os.Getenv(setting.name))); v {
+		switch v := strings.ToLower(strings.TrimSpace(getenv(setting.name))); v {
 		case "":
 		case "1", "on", "true":
 			*setting.dst = true
@@ -170,7 +176,7 @@ func loadExpertCacheConfig() (cfg expertCacheConfig, enabled bool, err error) {
 		{envExpertReaders, &cfg.Readers, 1},
 		{envReadChunkKB, &cfg.ReadChunkKB, 0},
 	} {
-		if v := os.Getenv(setting.name); v != "" {
+		if v := getenv(setting.name); v != "" {
 			n, err := strconv.Atoi(v)
 			if err != nil || n < setting.min {
 				return cfg, false, fmt.Errorf("%s=%q: want an integer >= %d", setting.name, v, setting.min)
@@ -178,10 +184,10 @@ func loadExpertCacheConfig() (cfg expertCacheConfig, enabled bool, err error) {
 			*setting.dst = n
 		}
 	}
-	if cfg.Prefetch, err = prefetchConfigFromEnv(); err != nil {
+	if cfg.Prefetch, err = prefetchConfigFrom(getenv); err != nil {
 		return cfg, false, err
 	}
-	if cfg.DraftRows, err = draftRowPolicyFromEnv(); err != nil {
+	if cfg.DraftRows, err = draftRowPolicyFrom(getenv); err != nil {
 		return cfg, false, err
 	}
 	return cfg, cfg.Mode != expertModeResident, nil

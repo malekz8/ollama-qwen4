@@ -111,12 +111,16 @@ func (p prefetchConfig) String() string {
 }
 
 func prefetchConfigFromEnv() (prefetchConfig, error) {
+	return prefetchConfigFrom(os.Getenv)
+}
+
+func prefetchConfigFrom(getenv func(string) string) (prefetchConfig, error) {
 	cfg := defaultPrefetchConfig()
 	var err error
-	if cfg.Predictor, err = parsePrefetchPredictor(os.Getenv(envPrefetch)); err != nil {
+	if cfg.Predictor, err = parsePrefetchPredictor(getenv(envPrefetch)); err != nil {
 		return cfg, err
 	}
-	if v := strings.TrimSpace(os.Getenv(envPrefetchN)); v != "" {
+	if v := strings.TrimSpace(getenv(envPrefetchN)); v != "" {
 		n, err := strconv.Atoi(v)
 		if err != nil || n < 1 {
 			return cfg, fmt.Errorf("%s=%q: want an integer >= 1", envPrefetchN, v)
