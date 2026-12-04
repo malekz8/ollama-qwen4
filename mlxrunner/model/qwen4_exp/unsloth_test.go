@@ -227,3 +227,46 @@ func TestParseUnslothConfig(t *testing.T) {
 		t.Fatalf("unexpected config: layers=%d hidden=%d mtp=%d", cfg.NumHiddenLayers, cfg.HiddenSize, cfg.MTPNumHiddenLayers)
 	}
 }
+
+func TestNormalizeMLXTensorsUnshiftsNorms(t *testing.T) {
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		ones := func() *mlx.Array { return mlx.FromValues([]float32{1.5, 0.75}, 2).AsType(mlx.DTypeBFloat16) }
+		tensors := map[string]*mlx.Array{
+			"model.layers.0.attn_hyper_connection.hc_norm.weight":  ones(),
+			"model.hyper_connection_mixer.hc_norm.weight":          ones(),
+			"model.layers.1.ple.norm_conv.weight":                  ones(),
+			"model.layers.3.self_attn.indexer.q_layernorm.weight":  ones(),
+			"model.layers.3.self_attn.k_norm.weight":               ones(),
+			"model.layers.0.linear_attn.norm.weight":               ones(),
+			"model.layers.0.mlp.gate.weight":                       ones(),
+			"mtp.layers.0.attn_hyper_connection.hc_norm.weight":    ones(),
+			"model.language_model.layers.0.input_layernorm.weight": ones(),
+		}
+		normalizeMLXTensors(tensors)
+		want := map[string]float32{
+			"model.language_model.layers.0.attn_hyper_connection.hc_norm.weight": 0.5,
+			"model.language_model.hyper_connection_mixer.hc_norm.weight":         0.5,
+			"model.language_model.layers.1.ple.norm_conv.weight":                 0.5,
+			"model.language_model.layers.3.self_attn.indexer.q_layernorm.weight": 0.5,
+			"model.language_model.layers.3.self_attn.k_norm.weight":              0.5,
+			"model.language_model.layers.0.linear_attn.norm.weight":              1.5,
+			"model.language_model.layers.0.mlp.gate.weight":                      1.5,
+			"mtp.layers.0.attn_hyper_connection.hc_norm.weight":                  1.5,
+			"model.language_model.layers.0.input_layernorm.weight":               1.5,
+		}
+		if len(tensors) != len(want) {
+			t.Fatalf("got %d tensors, want %d", len(tensors), len(want))
+		}
+		for name, first := range want {
+			v, ok := tensors[name]
+			if !ok {
+				t.Fatalf("missing %s", name)
+			}
+			got := v.AsType(mlx.DTypeFloat32)
+			mlx.Eval(got)
+			if f := got.Floats(); f[0] != first {
+				t.Errorf("%s: got %v, want first %v", name, f, first)
+			}
+		}
+	})
+}
