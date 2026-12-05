@@ -36,8 +36,10 @@ type Model struct {
 	Layers      []*Layer
 	OutputMixer *hyperConnection
 	LMHead      nn.LinearLayer
-	MTP         *MTPHead
-	Vision      *qwen3_5.VisionAdapter
+	// DraftVocab restricts the MTP drafter's head (draft_vocab.go).
+	DraftVocab *draftVocabHead
+	MTP        *MTPHead
+	Vision     *qwen3_5.VisionAdapter
 
 	*Config
 	tok         *tokenizer.Tokenizer
@@ -148,6 +150,9 @@ func (m *Model) LoadWeights(tensors map[string]*mlx.Array) error {
 	}
 	if m.MTP, err = m.loadMTP(linears, tensors); err != nil {
 		return fmt.Errorf("load MTP: %w", err)
+	}
+	if err := m.enableDraftVocab(); err != nil {
+		return fmt.Errorf("draft vocabulary: %w", err)
 	}
 	m.Vision, err = qwen3_5.NewVisionAdapter(m.configData, tensors, qwen3_5.VisionAdapterConfig{
 		HiddenSize:   m.HiddenSize,
