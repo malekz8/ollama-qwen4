@@ -245,6 +245,13 @@ type TeacherForcedOptions struct {
 	Temperature float64
 	// Progress, if set, receives a line per finished window.
 	Progress io.Writer
+	// Dump, if set, receives the reference pass's full log-probabilities
+	// (kld_dump.go), the whole vector for the first DumpFull positions.
+	Dump     string
+	DumpFull int
+	// RefBlock runs the reference pass in verify forwards of RefBlock+1
+	// rows (every draft accepted), as the runner verifies MTP drafts.
+	RefBlock int
 }
 
 // maxPrefillChunk bounds unscored prefill forwards (the runner's cap with
@@ -904,7 +911,15 @@ func (t *TeacherForced) runReference(o TeacherForcedOptions, h refHeader) (Polic
 	var nll, tail float64
 	scored := 0
 	len_ := newLenientAcc(o, t.vocab())
-	t.block, t.verifyForwards, t.keptTokens, t.verifyRows, t.roughRows = 0, 0, 0, 0, 0
+	t.block, t.verifyForwards, t.keptTokens, t.verifyRows, t.roughRows = max(0, o.RefBlock), 0, 0, 0, 0
+	defer func() { t.block = 0 }()
+	var dump *logprobDump
+	if o.Dump != "" {
+		if dump, err = createLogprobDump(o.Dump, t.vocab(), int(h.Positions), o.DumpFull); err != nil {
+			f.Close()
+			return PolicyResult{}, err
+		}
+	}
 	mlx.ResetPeakMemory()
 	wall := time.Now()
 	elapsed, stats, err := t.sweep(o, func(w window, i int, lp, draft *mlx.Array) error {
@@ -932,10 +947,20 @@ func (t *TeacherForced) runReference(o TeacherForcedOptions, h refHeader) (Polic
 		}
 		tail += float64(rec.tail)
 		len_.add(&rec, lp, draft)
+		if dump != nil {
+			if err := dump.add(lp.Floats()); err != nil {
+				return err
+			}
+		}
 		return writeRef(bw, rec)
 	})
 	if err == nil {
 		err = bw.Flush()
+	}
+	if dump != nil {
+		if derr := dump.close(); err == nil {
+			err = derr
+		}
 	}
 	if cerr := f.Close(); err == nil {
 		err = cerr

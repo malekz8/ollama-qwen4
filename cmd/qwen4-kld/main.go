@@ -56,8 +56,9 @@ import (
 
 type options struct {
 	model, text, out, ref, policies, lenient     string
-	dumpTokens                                   string
+	dumpTokens, dumpLogprobs                     string
 	ctx, prefill, prefillChunk, topK, maxTokens  int
+	dumpFull, refBlock                           int
 	budgetMB, scratchMB, temp, bf16KLD, marginGB float64
 	dryRun                                       bool
 }
@@ -78,6 +79,9 @@ func main() {
 	flag.Float64Var(&o.bf16KLD, "bf16-kld", 0.04, "KLD of the exact 4-bit model vs bf16, for the additive total_vs_bf16 estimate")
 	flag.StringVar(&o.out, "out", "runs/qwen4/kld", "output directory (results.jsonl, reference file)")
 	flag.StringVar(&o.dumpTokens, "dump-tokens", "", "write the scored windows and reference header fields as JSON to this file and exit (no weights loaded): for an external reference scorer")
+	flag.StringVar(&o.dumpLogprobs, "dump-logprobs", "", "write the exact reference pass's full log-probabilities (hash and argmax per position, whole vectors for the first -dump-full) to this file, for runs/qwen4/logit_diff.py; needs a fresh -out (the reference must run)")
+	flag.IntVar(&o.dumpFull, "dump-full", 32, "positions whose whole log-prob vector -dump-logprobs keeps")
+	flag.IntVar(&o.refBlock, "ref-block", 0, "run the exact reference in verify forwards of N+1 rows (all drafts accepted), as the runner verifies MTP drafts")
 	flag.StringVar(&o.ref, "ref", "", "reference file (default <out>/ref.bin); reused when it matches the tokens and settings")
 	flag.Float64Var(&o.scratchMB, "scratch-mb", 800, "RAM gate: MLX scratch and load-time buffers")
 	flag.Float64Var(&o.marginGB, "margin-gb", marginGate/1e9, "RAM gate: reclaimable memory that must stay free, GB")
@@ -205,6 +209,12 @@ func evaluate(o options, policies []qwen4_exp.Policy, deltas []float64) error {
 	opts := qwen4_exp.TeacherForcedOptions{
 		Docs: docs, Context: o.ctx, Prefill: o.prefill, PrefillChunk: o.prefillChunk, TopK: o.topK, RefPath: o.ref,
 		Policies: policies, Lenient: deltas, Temperature: o.temp, Progress: os.Stderr,
+		Dump: o.dumpLogprobs, DumpFull: o.dumpFull, RefBlock: o.refBlock,
+	}
+	if o.dumpLogprobs != "" {
+		if _, err := os.Stat(o.ref); err == nil {
+			return fmt.Errorf("-dump-logprobs needs the reference pass, but %s exists (would be reused): give a fresh -out", o.ref)
+		}
 	}
 	if o.dumpTokens != "" {
 		spec, err := json.Marshal(opts.Spec(tf.Vocab()))
@@ -217,7 +227,7 @@ func evaluate(o options, policies []qwen4_exp.Policy, deltas []float64) error {
 		fmt.Fprintf(os.Stderr, "wrote %s: %d positions\n", o.dumpTokens, opts.Positions())
 		return nil
 	}
-	blocks := 0
+	blocks := max(0, o.refBlock)
 	for _, p := range policies {
 		blocks = max(blocks, p.Block)
 	}
