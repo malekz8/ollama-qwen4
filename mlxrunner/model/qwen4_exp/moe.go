@@ -18,6 +18,10 @@ type sparseMoE struct {
 	// scalar as one matmul (fuse.go); nil when they could not be merged.
 	SharedIn *MergedLinear
 
+	// routeCounts counts routed experts (the MTP head with
+	// OLLAMA_QWEN4_MTP_ROUTE_STATS; mtp_experts.go).
+	routeCounts []uint64
+
 	// Slots is set when GateUp and Down are slot banks of the SSD expert
 	// cache (expert_slots.go) holding only some of the layer's experts; the
 	// gathers then run on slot ids.
@@ -155,6 +159,9 @@ func loadExpertGlobalScale(tensors map[string]*mlx.Array, base string, experts i
 func (m *sparseMoE) Forward(x *mlx.Array, cfg *Config) *mlx.Array {
 	indices, scores := m.route(x, cfg)
 	splitMark(&splitTimes.Router, indices, scores)
+	if m.routeCounts != nil {
+		m.countRoutes(indices)
+	}
 	dims := x.Dims()
 	rows, topK := dims[0]*dims[1], int(cfg.NumExpertsPerTok)
 	xFlat := mlx.Reshape(x, int32(rows), cfg.HiddenSize)

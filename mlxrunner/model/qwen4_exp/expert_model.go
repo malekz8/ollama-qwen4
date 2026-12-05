@@ -75,6 +75,7 @@ func (m *Model) LogRequestStats() {
 	if m.experts != nil {
 		m.experts.logRequest()
 	}
+	m.writeMTPRouteStats()
 }
 
 // Close waits for the expert cache's reads and closes its blob files (the

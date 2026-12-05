@@ -151,6 +151,9 @@ func (m *Model) LoadWeights(tensors map[string]*mlx.Array) error {
 	if m.MTP, err = m.loadMTP(linears, tensors); err != nil {
 		return fmt.Errorf("load MTP: %w", err)
 	}
+	if err := m.enableMTPExperts(); err != nil {
+		return fmt.Errorf("MTP experts: %w", err)
+	}
 	if err := m.enableDraftVocab(); err != nil {
 		return fmt.Errorf("draft vocabulary: %w", err)
 	}
