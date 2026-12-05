@@ -11,6 +11,11 @@ import (
 	"github.com/ollama/ollama/mlxrunner/model/qwen3_5"
 	"github.com/ollama/ollama/mlxrunner/nn"
 	"github.com/ollama/ollama/mlxrunner/tokenizer"
+	"os"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"time"
 )
 
 func init() {
@@ -199,6 +204,7 @@ func (m *Model) Forward(b *batch.Batch, caches []cache.Layer) (*mlx.Array, *mlx.
 	if len(caches) != 0 && len(caches) < m.numCaches {
 		panic(fmt.Sprintf("Qwen cache count = %d, need at least %d", len(caches), m.numCaches))
 	}
+	defer func(start time.Time) { forwardWall.Add(int64(time.Since(start))) }(time.Now())
 	L := int32(b.InputIDs.Dim(1))
 	var mrope []int32
 	if m.Vision != nil {
@@ -239,6 +245,26 @@ func (m *Model) Forward(b *batch.Batch, caches []cache.Layer) (*mlx.Array, *mlx.
 		hidden = m.layerScope(func() *mlx.Array {
 			return layer.Forward(hidden, b, c, side, ropePositions, m.Config)
 		})
+		if eagerCache && len(caches) > 0 {
+			// The routing syncs evaluate only what the routers need; the
+			// layer's cache writes (recurrent state copies, verify snapshots,
+			// KV and Engram history) would otherwise all run after the last
+			// layer. Queue them now, so the GPU runs them while later layers
+			// wait on the SSD. Same graph, same results.
+			var state []*mlx.Array
+			for _, l := range []cache.Layer{c, side} {
+				if l != nil {
+					state = append(state, l.State()...)
+				}
+			}
+			if layer.PLE != nil {
+				state = append(state, caches[layer.pleCache].State()...)
+			}
+			state = slices.DeleteFunc(state, func(a *mlx.Array) bool { return a == nil })
+			if len(state) > 0 {
+				mlx.AsyncEval(state...)
+			}
+		}
 	}
 	if m.experts != nil {
 		hidden = m.experts.endForward(hidden, tokens)
@@ -249,6 +275,16 @@ func (m *Model) Forward(b *batch.Batch, caches []cache.Layer) (*mlx.Array, *mlx.
 	splitForwardDone()
 	return hidden, multiHidden
 }
+
+// OLLAMA_QWEN4_EAGER_CACHE=off leaves every layer's cache writes to the
+// forward's final evaluation (see Forward). On by default.
+const envEagerCache = "OLLAMA_QWEN4_EAGER_CACHE"
+
+var eagerCache = !strings.EqualFold(strings.TrimSpace(os.Getenv(envEagerCache)), "off")
+
+// forwardWall sums Forward's wall time (the graph building plus every sync
+// inside it, not the GPU work after its last sync); logged per request.
+var forwardWall atomic.Int64
 
 func (m *Model) Unembed(hidden *mlx.Array) *mlx.Array {
 	logits := m.LMHead.Forward(hidden)

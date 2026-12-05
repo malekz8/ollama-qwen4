@@ -216,6 +216,8 @@ func (d *mtpDraftSession) flush() {
 	if len(d.pendingTokens) == 0 {
 		return
 	}
+	start := draftProfileStart()
+	defer draftProfileDone(&draftTimes.flush, start, 0)
 	spec := d.drafter.spec
 	for _, c := range spec.draftKV {
 		if c.Offset() > d.committedDraftOffset {
@@ -277,10 +279,17 @@ func (d *mtpDraftSession) setHeld(hidden, auxHidden *mlx.Array) {
 // A head with draft caches settles the frontier pair first, so its first step
 // reuses the held frontier row with no head call; a cacheless head re-attends
 // the target caches read-only, anchored at the last committed slot.
-func (d *mtpDraftSession) propose(current *mlx.Array, maxTokens int) *draftCandidates {
+func (d *mtpDraftSession) propose(current *mlx.Array, maxTokens int) (out *draftCandidates) {
 	if maxTokens <= 0 || d.frontierHidden == nil {
 		return nil
 	}
+	start := draftProfileStart()
+	defer func() {
+		if draftProfiling && out != nil {
+			mlx.Eval(out.Arrays()...)
+		}
+		draftProfileDone(&draftTimes.propose, start, maxTokens)
+	}()
 	spec := d.drafter.spec
 	r := spec.r
 

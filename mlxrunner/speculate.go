@@ -155,6 +155,9 @@ func (s *speculationSession) beginRound() {
 		return
 	}
 	now := time.Now()
+	if !s.lastRoundStart.IsZero() {
+		draftProfileRound(now.Sub(s.lastRoundStart))
+	}
 	if !s.lastRoundStart.IsZero() && s.roundDrafts >= 0 {
 		if s.roundDrafts == s.prevDrafts {
 			s.depth.cost.observe(s.roundDrafts, now.Sub(s.lastRoundStart))
@@ -514,6 +517,18 @@ func (r *Runner) acceptDrafts(rounds []draftRound) []draftOutcome {
 	var rough []bool
 	var auxHiddenSeq *mlx.Array
 	var retainedFeatures []*mlx.Array
+	var verifyStart, acceptStart time.Time
+	if draftProfiling {
+		mlx.DefaultStream().Synchronize()
+		verifyStart = time.Now()
+		defer func() {
+			if !acceptStart.IsZero() {
+				mlx.DefaultStream().Synchronize()
+				draftTimes.accept += time.Since(acceptStart)
+				draftTimes.verifies++
+			}
+		}()
+	}
 	mlx.ScopedEval(func() []*mlx.Array {
 		if rowAware != nil {
 			rowAware.BeginVerify()
@@ -526,6 +541,11 @@ func (r *Runner) acceptDrafts(rounds []draftRound) []draftOutcome {
 		}
 		auxHiddenSeq = aux
 		logits := r.Model.Unembed(hidden)
+		if draftProfiling {
+			mlx.Eval(logits, aux)
+			draftTimes.forward += time.Since(verifyStart)
+			acceptStart = time.Now()
+		}
 		arrays := []*mlx.Array{aux}
 		for i, round := range rounds {
 			v := &verified[i]

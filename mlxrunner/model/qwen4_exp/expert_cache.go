@@ -369,6 +369,14 @@ func (c *expertCache) logRequest() {
 	if c.trace != nil {
 		c.trace.flush()
 	}
+	if d.Tokens > 0 {
+		per := func(ns int64) float64 { return float64(ns) / 1e6 / float64(d.Tokens) }
+		slog.Info("Qwen forward wall", "forward_wall_ms_per_token", per(forwardWall.Swap(0)),
+			"ple_ids_sync_ms_per_token", per(pleIDTime.Swap(0)), "ple_rows_ms_per_token", per(pleLookupTime.Swap(0)),
+			"install_ms_per_token", per(d.InstallTime.Nanoseconds()), "read_wait_ms_per_token", per(d.ReadWait.Nanoseconds()),
+			"sync_wait_ms_per_token", per(d.SyncWait.Nanoseconds()), "host_ms_per_token", per(d.HostTime.Nanoseconds()),
+			"prefetch_wait_ms_per_token", per(d.PrefetchWait.Nanoseconds()), "forwards", d.Forwards)
+	}
 	if splitProfiling {
 		slog.Info("Qwen split profile (ms/token)", "stages", takeSplitProfile().logValue(d.Tokens))
 	}

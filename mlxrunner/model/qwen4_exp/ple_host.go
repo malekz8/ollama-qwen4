@@ -10,6 +10,9 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/ollama/ollama/fs/safetensors"
 	"github.com/ollama/ollama/manifest"
@@ -328,9 +331,19 @@ func (t *hostPLETable) shardFor(id int64) (*hostPLEShard, int64) {
 	return shard, id - shard.rowStart
 }
 
+// pleReadWorkers read a lookup's distinct rows in parallel.
+const pleReadWorkers = 8
+
+// pleLookupTime and pleIDTime sum the host lookups' row copies and their id
+// read-backs (a GPU sync); the expert cache logs them per request.
+var pleLookupTime, pleIDTime atomic.Int64
+
 func (t *hostPLETable) lookup(globalIDs *mlx.Array) *mlx.Array {
 	shape := globalIDs.Dims()
+	idStart := time.Now()
 	ids := globalIDs.AsType(mlx.DTypeInt32).Ints()
+	pleIDTime.Add(int64(time.Since(idStart)))
+	defer func(start time.Time) { pleLookupTime.Add(int64(time.Since(start))) }(time.Now())
 	order := make([]int, len(ids))
 	for i, id := range ids {
 		if id < 0 || int64(id) >= t.totalRows {
@@ -364,22 +377,56 @@ func (t *hostPLETable) lookup(globalIDs *mlx.Array) *mlx.Array {
 		}
 		copy(dst, src)
 	}
+	// Each distinct row is read once (by its first output in id order), by
+	// several workers at once: a row not in the page cache is a page fault per
+	// part, and the SSD serves concurrent faults in parallel. Repeated ids then
+	// copy the first output's bytes.
+	var firsts []int
+	previousID := int32(-1)
+	for _, output := range order {
+		if id := ids[output]; id != previousID {
+			firsts = append(firsts, output)
+			previousID = id
+		}
+	}
+	readRow := func(output int) {
+		shard, row := t.shardFor(int64(ids[output]))
+		read(shard, shard.weightStart, weightRow, row, weights[output*weightRow:(output+1)*weightRow], "weight")
+		read(shard, shard.scaleStart, scaleRow, row, scales[output*scaleRow:(output+1)*scaleRow], "scale")
+		read(shard, shard.biasStart, biasRow, row, biases[output*biasRow:(output+1)*biasRow], "bias")
+	}
+	workers := min(pleReadWorkers, len(firsts))
+	if workers <= 1 {
+		for _, output := range firsts {
+			readRow(output)
+		}
+	} else {
+		var wg sync.WaitGroup
+		next := make(chan int, len(firsts))
+		for _, output := range firsts {
+			next <- output
+		}
+		close(next)
+		for range workers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for output := range next {
+					readRow(output)
+				}
+			}()
+		}
+		wg.Wait()
+	}
 	previousID, previousOutput := int32(-1), -1
 	for _, output := range order {
 		id := ids[output]
-		w := weights[output*weightRow : (output+1)*weightRow]
-		sc := scales[output*scaleRow : (output+1)*scaleRow]
-		bi := biases[output*biasRow : (output+1)*biasRow]
 		if id == previousID {
-			copy(w, weights[previousOutput*weightRow:(previousOutput+1)*weightRow])
-			copy(sc, scales[previousOutput*scaleRow:(previousOutput+1)*scaleRow])
-			copy(bi, biases[previousOutput*biasRow:(previousOutput+1)*biasRow])
+			copy(weights[output*weightRow:(output+1)*weightRow], weights[previousOutput*weightRow:(previousOutput+1)*weightRow])
+			copy(scales[output*scaleRow:(output+1)*scaleRow], scales[previousOutput*scaleRow:(previousOutput+1)*scaleRow])
+			copy(biases[output*biasRow:(output+1)*biasRow], biases[previousOutput*biasRow:(previousOutput+1)*biasRow])
 			continue
 		}
-		shard, row := t.shardFor(int64(id))
-		read(shard, shard.weightStart, weightRow, row, w, "weight")
-		read(shard, shard.scaleStart, scaleRow, row, sc, "scale")
-		read(shard, shard.biasStart, biasRow, row, bi, "bias")
 		previousID, previousOutput = id, output
 	}
 

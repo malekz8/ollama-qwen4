@@ -4,6 +4,7 @@ import (
 	"log/slog"
 	"os"
 	"runtime/pprof"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -11,11 +12,12 @@ import (
 
 // OLLAMA_QWEN4_CPUPROFILE=<path> writes a Go CPU profile of the runner to
 // path, starting at the first request (the first time the expert cache logs
-// a request) and stopping 90 seconds later, to see where the host time
-// between a visit's routing read and its gathers goes (go tool pprof).
-const envCPUProfile = "OLLAMA_QWEN4_CPUPROFILE"
-
-const cpuProfileSeconds = 90
+// a request) and stopping OLLAMA_QWEN4_CPUPROFILE_SECONDS (default 90)
+// later, to see where the runner's CPU time goes (go tool pprof).
+const (
+	envCPUProfile        = "OLLAMA_QWEN4_CPUPROFILE"
+	envCPUProfileSeconds = "OLLAMA_QWEN4_CPUPROFILE_SECONDS"
+)
 
 var cpuProfileOnce sync.Once
 
@@ -35,8 +37,12 @@ func startCPUProfile() {
 			f.Close()
 			return
 		}
-		slog.Info("Qwen CPU profile started", "path", path, "seconds", cpuProfileSeconds)
-		time.AfterFunc(cpuProfileSeconds*time.Second, func() {
+		seconds := 90
+		if v, err := strconv.Atoi(strings.TrimSpace(os.Getenv(envCPUProfileSeconds))); err == nil && v > 0 {
+			seconds = v
+		}
+		slog.Info("Qwen CPU profile started", "path", path, "seconds", seconds)
+		time.AfterFunc(time.Duration(seconds)*time.Second, func() {
 			pprof.StopCPUProfile()
 			f.Close()
 			slog.Info("Qwen CPU profile written", "path", path)
