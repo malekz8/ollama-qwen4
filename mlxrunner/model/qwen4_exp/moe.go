@@ -242,6 +242,9 @@ func (m *sparseMoE) weightRoutes(x, down, scores, shared *mlx.Array, cfg *Config
 	if shared == nil {
 		shared = m.sharedExpert(x)
 	}
+	if renormProbePath != "" && m.Slots != nil {
+		probeRenorm(m.Slots.layer, differentiated, scores, shared)
+	}
 	return mlx.Add(out, shared)
 }
 
