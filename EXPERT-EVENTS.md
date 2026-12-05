@@ -4,6 +4,16 @@ What the SSD expert cache did at each MoE visit of each decode token, served ove
 Experts panel. Code: `mlxrunner/model/inkling2/expert_events.go` (ring), `mlxrunner/server.go` (runner route),
 `server/inkling_experts.go` (server proxy), types in `api/inkling.go`.
 
+## Qwen4-35B-A3B (2026-12-05)
+The same feed and schema serve Qwen 4 (`mlxrunner/model/qwen4_exp/expert_events.go`, env `OLLAMA_QWEN4_EXPERT_EVENTS`):
+`layers` 40, `experts` 256, `top_k` 8, `passes` 1, and `plan` is one visit per layer (`visit` = `layer`). Qwen 4's
+prefetcher installs a layer's look-ahead reads when the visit starts, before it looks at its slots; those experts are
+reported in `prefetched_ids` (and `loaded_ids`), not in `hit_ids`, and `resident_ids` leaves them out. `waited_ids` are
+the kept experts that were not resident; `loads` counts them. `stats.prefetch_reads`/`served`/`wasted`/`cancelled` map to
+the cache's PrefetchQueued/Used/Wasted/Late. Every Qwen 4 visit syncs its routing anyway, so recording adds no GPU sync;
+outputs are bit identical with the feed on and off (`TestExpertEventsBitIdentical`, tiny model, threshold + prefetch,
+decode and verify forwards).
+
 ## Endpoints
 - **Server:** `GET /api/inkling/experts?since=<forward>&limit=<n>&resident=0|1&model=<name>` (for example
   `http://127.0.0.1:11435/api/inkling/experts?since=0`). The server finds the loaded MLX runner whose model has the

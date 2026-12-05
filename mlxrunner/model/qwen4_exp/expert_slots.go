@@ -219,6 +219,8 @@ func (s *expertSlots) forward(m *sparseMoE, xFlat, indices, scores *mlx.Array, c
 	}
 	slices.Sort(need)
 	need = slices.Compact(need)
+	c.events.visit(s, rows, ids, w, keep, resident, need, misses, dropped, c.pf.installed, c.pf.queued)
+	defer c.events.closeVisit()
 	// Bookkeeping that does not change this visit's reads or victims runs
 	// while its reads proceed (readAll). The LFU update may move after the
 	// victim choice: a visit decays every count by the same factor and only

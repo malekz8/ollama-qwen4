@@ -163,6 +163,9 @@ type prefetcher struct {
 	// predicted marks the target layers whose next visit was predicted.
 	jobs      [][]*slotPrefetch
 	predicted []bool
+	// installed and queued are the experts the last settle made resident
+	// and the ones it had queued (the expert event feed reads them).
+	installed, queued []int
 	// queue holds reads predicted by the running visit and not yet
 	// submitted: they go to the store after the visit's own reads.
 	queue []*slotPrefetch
@@ -386,6 +389,7 @@ func (p *prefetcher) settle(s *expertSlots, ids []int32) bool {
 	predicted := p.predicted[s.layer]
 	p.predicted[s.layer] = false
 	jobs := p.jobs[s.layer]
+	p.installed, p.queued = p.installed[:0], p.queued[:0]
 	if len(jobs) == 0 {
 		return predicted
 	}
@@ -409,6 +413,9 @@ func (p *prefetcher) settle(s *expertSlots, ids []int32) bool {
 	}
 	start := time.Now()
 	var late, loaded, used, wasted, failed uint64
+	for _, j := range jobs {
+		p.queued = append(p.queued, j.expert)
+	}
 	for i, j := range jobs {
 		if cancelled[i] {
 			if j.prev >= 0 {
@@ -427,6 +434,7 @@ func (p *prefetcher) settle(s *expertSlots, ids []int32) bool {
 		}
 		s.adopt(j.slot, j.expert)
 		s.lastUse[j.slot] = c.clock
+		p.installed = append(p.installed, j.expert)
 		loaded++
 		if ids == nil {
 			continue

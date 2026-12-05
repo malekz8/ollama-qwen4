@@ -178,8 +178,9 @@ type expertCache struct {
 	// whileReading (set by a visit) runs once, right after the visit's first
 	// on-demand reads are submitted, or after the visit when it reads nothing.
 	whileReading func()
-	trace        *routeTrace // OLLAMA_QWEN4_ROUTE_TRACE (route_trace.go)
-	verify       verifyState // speculative verify bookkeeping (expert_draft_rows.go)
+	trace        *routeTrace   // OLLAMA_QWEN4_ROUTE_TRACE (route_trace.go)
+	events       *expertEvents // live feed for the studio (expert_events.go)
+	verify       verifyState   // speculative verify bookkeeping (expert_draft_rows.go)
 
 	clock    uint64
 	forwards uint64
@@ -230,6 +231,7 @@ func newExpertCache(cfg expertCacheConfig, store *expertStore, experts, topK int
 	}
 	c.pf = newPrefetcher(c, cfg.Prefetch, len(store.layers))
 	c.stats.Prefetch = cfg.Prefetch.String()
+	c.events = newExpertEvents(c)
 	// Every slot fill allocates host-to-GPU buffers; without a cap the
 	// allocator keeps the freed ones (OLLAMA_QWEN4_MLX_CACHE_MB).
 	previous := mlx.SetCacheLimit(cfg.MLXCacheMB << 20)
@@ -331,6 +333,7 @@ func (c *expertCache) beginForward(seqs, rows int) {
 	}
 	c.verify.beginForward(c.cfg.DraftRows, c.cfg.Mode, seqs, rows)
 	c.forwards++
+	c.events.beginForward(c.forwards, rows)
 	if c.forwards%256 == 0 {
 		slog.Debug("Qwen expert cache", "stats", c.Stats())
 	}
@@ -343,6 +346,7 @@ func (c *expertCache) endForward(hidden *mlx.Array, tokens int) *mlx.Array {
 	c.stats.Tokens += uint64(tokens)
 	c.stats.Forwards++
 	c.statsMu.Unlock()
+	c.events.endForward(tokens)
 	return hidden
 }
 
@@ -419,6 +423,7 @@ func (c *expertCache) addReadWait(d time.Duration) {
 	c.statsMu.Lock()
 	c.stats.ReadWait += d
 	c.statsMu.Unlock()
+	c.events.addWait(d)
 }
 
 func (c *expertCache) countRoutes(routes, misses int) {
@@ -446,6 +451,7 @@ func (c *expertCache) countLoads(layer, n int) {
 	c.statsMu.Lock()
 	c.stats.Loads += uint64(n)
 	c.layerStats[layer].Loads += uint64(n)
+	c.events.addLoads(n)
 	c.statsMu.Unlock()
 }
 
