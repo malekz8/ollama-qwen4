@@ -126,6 +126,17 @@ func (s *expertSlots) forward(m *sparseMoE, xFlat, indices, scores *mlx.Array, c
 			evals = append(evals, lookIDs[d], lookProbs[d])
 		}
 	}
+	var early *mlx.Array
+	var earlyResident []bool
+	if gpuSlots && !grouped && c.cfg.DirectSlots && c.cfg.Overlap {
+		if _, ok := s.slotViews(); ok {
+			// Router first, then the early gathers behind it (expert_gpu_slots.go).
+			early, earlyResident = s.earlyRoutes(xFlat, idArray)
+			mlx.AsyncEval(evals...)
+			mlx.AsyncEval(early)
+			s.setMarker(early)
+		}
+	}
 	mlx.Eval(evals...)
 	defer c.hostDone(c.syncDone(syncStart))
 	if s.afterSync != nil {
@@ -243,7 +254,13 @@ func (s *expertSlots) forward(m *sparseMoE, xFlat, indices, scores *mlx.Array, c
 			kept = mlx.Mul(kept, mlx.Div(total, left))
 		}
 	}
-	down := s.run(xFlat, ids, keep, resident, need, rows, k, misses, dropped, grouped)
+	var down *mlx.Array
+	if early != nil && len(need) > 0 && s.fits(need) {
+		down = s.finishEarly(early, earlyResident, xFlat, ids, keep, need, rows, k)
+	}
+	if down == nil {
+		down = s.run(xFlat, ids, keep, resident, need, rows, k, misses, dropped, grouped)
+	}
 	s.setMarker(down)
 	return down, kept
 }
