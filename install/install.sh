@@ -11,7 +11,10 @@
 # VISITS=<per-visit taus, e.g. v0-5=0.16+v42-47=0.12> TILE=1|8 (decode projection tile). LORA=name=path
 # (runtime LoRA; requests opt in with options.adapter=name), LORA=off removes it. LENIENT=<delta> (lenient draft
 # acceptance) MLXCACHE=<MB> (MLX buffer cache cap) PREFETCH_MB=<MB> (prefetch pool) QMV=on. Qwen 4:
-# QWEN4_BUDGET_MB (2750) QWEN4_PREFETCH_N (4) QWEN4_MLX_CACHE_MB (256). A re-run keeps the
+# QWEN4_BUDGET_MB (2750) QWEN4_PREFETCH_N (4) QWEN4_MLX_CACHE_MB (256) QWEN4_LENIENT=<delta|off> (Qwen 4's own lenient
+# acceptance, in place of LENIENT) QWEN4_DRAFT_TAU=<tau|off> QWEN4_DRAFT_VOCAB=<draft_vocab.json|off> QWEN4_EVICT=lru|lfu:D
+# (empty = the package default; the 2026-12-05 < 0.05-KLD setting is LENIENT 0.5, DRAFT_TAU 0.1, DRAFT_VOCAB on,
+# PREFETCH_N 8, EVICT lfu:0.95). A re-run keeps the
 # installed service's values for the options you do not pass.
 set -euo pipefail
 repo="${0:A:h:h}"
@@ -39,6 +42,10 @@ qmv="${QMV-$(installed OLLAMA_INKLING_NVFP4_QMV)}"   # on: custom NVFP4 gather Q
 q4budget="${QWEN4_BUDGET_MB:-$(installed OLLAMA_QWEN4_EXPERT_BUDGET_MB)}"; q4budget="${q4budget:-2750}"
 q4pfn="${QWEN4_PREFETCH_N:-$(installed OLLAMA_QWEN4_PREFETCH_N)}"; q4pfn="${q4pfn:-4}"
 q4cache="${QWEN4_MLX_CACHE_MB:-$(installed OLLAMA_QWEN4_MLX_CACHE_MB)}"; q4cache="${q4cache:-256}"
+q4lenient="${QWEN4_LENIENT-$(installed OLLAMA_QWEN4_SPEC_LENIENT)}"
+q4dtau="${QWEN4_DRAFT_TAU-$(installed OLLAMA_QWEN4_DRAFT_TAU)}"
+q4vocab="${QWEN4_DRAFT_VOCAB-$(installed OLLAMA_QWEN4_DRAFT_VOCAB)}"; [[ "$q4vocab" == off ]] && q4vocab=""
+q4evict="${QWEN4_EVICT-$(installed OLLAMA_QWEN4_EVICT)}"
 lora="${LORA-$(installed OLLAMA_INKLING_LORA)}"   # name=path of a runtime LoRA GGUF (pi=~/models/.../pi-lora-F16.gguf), off = none
 [[ "$lora" == off ]] && lora=""
 
@@ -87,6 +94,10 @@ $([[ -n "$lora" ]] && echo "    <key>OLLAMA_INKLING_LORA</key><string>$lora</str
     <key>OLLAMA_QWEN4_EXPERT_BUDGET_MB</key><string>$q4budget</string>
     <key>OLLAMA_QWEN4_PREFETCH_N</key><string>$q4pfn</string>
     <key>OLLAMA_QWEN4_MLX_CACHE_MB</key><string>$q4cache</string>
+$([[ -n "$q4lenient" ]] && echo "    <key>OLLAMA_QWEN4_SPEC_LENIENT</key><string>$q4lenient</string>")
+$([[ -n "$q4dtau" ]] && echo "    <key>OLLAMA_QWEN4_DRAFT_TAU</key><string>$q4dtau</string>")
+$([[ -n "$q4vocab" ]] && echo "    <key>OLLAMA_QWEN4_DRAFT_VOCAB</key><string>$q4vocab</string>")
+$([[ -n "$q4evict" ]] && echo "    <key>OLLAMA_QWEN4_EVICT</key><string>$q4evict</string>")
   </dict>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>

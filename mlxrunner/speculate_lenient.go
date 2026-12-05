@@ -40,6 +40,13 @@ func parseSpecLenient(v string) (float64, error) {
 // log(delta) of that row's best score ([draftCount] int32), or nil when off.
 func (r *Runner) lenientMask(slot int, rowLogits, draftTokens *mlx.Array, draftCount int) *mlx.Array {
 	delta, err := specLenient()
+	// A model may set its own delta (e.g. OLLAMA_QWEN4_SPEC_LENIENT), so two
+	// models served by one process need not share it.
+	if m, ok := r.Model.(interface{ SpecLenient() (float64, bool) }); ok {
+		if d, set := m.SpecLenient(); set {
+			delta, err = d, nil
+		}
+	}
 	if err != nil || delta <= 0 {
 		return nil
 	}
