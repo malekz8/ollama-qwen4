@@ -208,23 +208,25 @@ func (s *expertSlots) forward(m *sparseMoE, xFlat, indices, scores *mlx.Array, c
 	}
 	slices.Sort(need)
 	need = slices.Compact(need)
-	s.observeVisit(rows, len(ids), misses, need)
-	if c.cfg.Evict.LFU {
-		s.uses.visit(need, c.cfg.Evict.Decay)
-	}
-	if c.hook != nil {
-		c.hook(expertVisit{layer: s.layer, rows: rows, ids: ids, weights: w, resident: resident, keep: keep, need: need})
-	}
-	if c.trace != nil {
-		traceIDs, traceW := make([][]int32, len(lookIDs)), make([][]float32, len(lookIDs))
-		for d := range lookIDs {
-			if lookIDs[d] != nil {
-				traceIDs[d], traceW[d] = lookIDs[d].Ints(), lookProbs[d].Floats()
-			}
+	// Bookkeeping that does not change this visit's reads or victims runs
+	// while its reads proceed (readAll). The LFU update may move after the
+	// victim choice: a visit decays every count by the same factor and only
+	// raises the counts of need, which are never victims, so the victim
+	// order is the same.
+	c.whileReading = func() {
+		s.observeVisit(rows, len(ids), misses, need)
+		if c.cfg.Evict.LFU {
+			s.uses.visit(need, c.cfg.Evict.Decay)
 		}
-		c.trace.add(c.forwards, s.layer, rows, ids, w, resident, keep, traceIDs, traceW)
+		s.visitHooks(ids, w, resident, keep, need, rows, lookIDs, lookProbs)
+		c.pf.predict(s, look, rows)
 	}
-	c.pf.predict(s, look, rows)
+	defer func() {
+		if f := c.whileReading; f != nil {
+			c.whileReading = nil
+			f()
+		}
+	}()
 
 	kept := scores
 	if dropped != 0 {
@@ -244,6 +246,23 @@ func (s *expertSlots) forward(m *sparseMoE, xFlat, indices, scores *mlx.Array, c
 	down := s.run(xFlat, ids, keep, resident, need, rows, k, misses, dropped, grouped)
 	s.setMarker(down)
 	return down, kept
+}
+
+// visitHooks hands a visit's routing to the test hook and the route trace.
+func (s *expertSlots) visitHooks(ids []int32, w []float32, resident, keep []bool, need []int32, rows int, lookIDs, lookProbs []*mlx.Array) {
+	c := s.cache
+	if c.hook != nil {
+		c.hook(expertVisit{layer: s.layer, rows: rows, ids: ids, weights: w, resident: resident, keep: keep, need: need})
+	}
+	if c.trace != nil {
+		traceIDs, traceW := make([][]int32, len(lookIDs)), make([][]float32, len(lookIDs))
+		for d := range lookIDs {
+			if lookIDs[d] != nil {
+				traceIDs[d], traceW[d] = lookIDs[d].Ints(), lookProbs[d].Floats()
+			}
+		}
+		c.trace.add(c.forwards, s.layer, rows, ids, w, resident, keep, traceIDs, traceW)
+	}
 }
 
 // run picks how a visit's kept routes run. Every path computes each kept

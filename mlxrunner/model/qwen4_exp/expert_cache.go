@@ -174,9 +174,12 @@ type expertCache struct {
 	scope   *mlx.Scope
 	model   *Model
 
-	pf     *prefetcher // router look-ahead (expert_prefetch.go)
-	trace  *routeTrace // OLLAMA_QWEN4_ROUTE_TRACE (route_trace.go)
-	verify verifyState // speculative verify bookkeeping (expert_draft_rows.go)
+	pf *prefetcher // router look-ahead (expert_prefetch.go)
+	// whileReading (set by a visit) runs once, right after the visit's first
+	// on-demand reads are submitted, or after the visit when it reads nothing.
+	whileReading func()
+	trace        *routeTrace // OLLAMA_QWEN4_ROUTE_TRACE (route_trace.go)
+	verify       verifyState // speculative verify bookkeeping (expert_draft_rows.go)
 
 	clock    uint64
 	forwards uint64
@@ -483,6 +486,12 @@ func (c *expertCache) readAll(layer int, experts []int, dsts [][expertParts][]by
 			errs[i] = err
 			wg.Done()
 		})
+	}
+	// The visit's work that does not depend on these bytes (next-layer
+	// prediction, counters) runs while the SSD reads.
+	if f := c.whileReading; f != nil {
+		c.whileReading = nil
+		f()
 	}
 	c.pf.flush()
 	wg.Wait()
