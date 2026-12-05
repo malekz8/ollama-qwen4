@@ -354,6 +354,7 @@ func (c *expertCache) Stats() ExpertCacheStats {
 
 // logRequest logs the counters gained since the last call.
 func (c *expertCache) logRequest() {
+	startCPUProfile()
 	s := c.Stats()
 	d := s.sub(c.logged)
 	c.logged = s

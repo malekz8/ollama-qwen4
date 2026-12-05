@@ -85,20 +85,33 @@ func (u *useCounts) reset() {
 	u.visits = 0
 }
 
-// victimOrder orders two occupied or empty slots of s for eviction: empty
-// slots first, then by the eviction policy.
-func (s *expertSlots) victimOrder(a, b int) int {
-	ea, eb := s.slotExpert[a], s.slotExpert[b]
-	if (ea < 0) != (eb < 0) {
-		if ea < 0 {
-			return -1
+// victimOrder returns the eviction order of s's slots: empty slots first,
+// then by the eviction policy (each slot's decayed count computed once, not
+// per comparison).
+func (s *expertSlots) victimOrder() func(a, b int) int {
+	p := s.cache.cfg.Evict
+	var counts []float64
+	if p.LFU {
+		counts = make([]float64, len(s.slotExpert))
+		for slot, e := range s.slotExpert {
+			if e >= 0 {
+				counts[slot] = s.uses.value(e, p.Decay)
+			}
 		}
-		return 1
 	}
-	if p := s.cache.cfg.Evict; p.LFU && ea >= 0 {
-		if c := cmp.Compare(s.uses.value(ea, p.Decay), s.uses.value(eb, p.Decay)); c != 0 {
-			return c
+	return func(a, b int) int {
+		ea, eb := s.slotExpert[a], s.slotExpert[b]
+		if (ea < 0) != (eb < 0) {
+			if ea < 0 {
+				return -1
+			}
+			return 1
 		}
+		if counts != nil && ea >= 0 {
+			if c := cmp.Compare(counts[a], counts[b]); c != 0 {
+				return c
+			}
+		}
+		return cmp.Compare(s.lastUse[a], s.lastUse[b])
 	}
-	return cmp.Compare(s.lastUse[a], s.lastUse[b])
 }

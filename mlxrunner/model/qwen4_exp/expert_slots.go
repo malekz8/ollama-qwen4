@@ -562,7 +562,7 @@ func (s *expertSlots) loadWith(need []int32, overlapViews [expertParts][]byte, o
 			victims = append(victims, slot)
 		}
 	}
-	slices.SortStableFunc(victims, s.victimOrder)
+	slices.SortStableFunc(victims, s.victimOrder())
 	if len(victims) < len(missing) {
 		panic(fmt.Sprintf("Qwen expert cache layer %d: %d missing experts for %d free slots", s.layer, len(missing), len(victims)))
 	}

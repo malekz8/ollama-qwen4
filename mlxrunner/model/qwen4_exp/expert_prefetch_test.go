@@ -1,6 +1,8 @@
 package qwen4_exp
 
 import (
+	"cmp"
+	"math"
 	"slices"
 	"testing"
 )
@@ -66,5 +68,20 @@ func TestPrefetchRank(t *testing.T) {
 	// Protection covers each row's top max(k, N), whatever N.
 	if _, protect := rank(expertModeThreshold, prefetchTau, 1, false); !slices.Equal(protect, []bool{true, true, true, true, true, true}) {
 		t.Errorf("protect with N 1: %v (want the per-row top-k)", protect)
+	}
+}
+
+// topIndices is the prefix of a stable descending sort, ties and NaN included.
+func TestTopIndices(t *testing.T) {
+	r := []float32{0.1, 0.5, 0.5, float32(math.NaN()), 0.9, 0.1, 0.5, 0, 0.9}
+	for n := 1; n <= len(r); n++ {
+		order := make([]int, len(r))
+		for i := range order {
+			order[i] = i
+		}
+		slices.SortStableFunc(order, func(a, b int) int { return cmp.Compare(r[b], r[a]) })
+		if got := topIndices(r, n, nil); !slices.Equal(got, order[:n]) {
+			t.Fatalf("n=%d: %v, want %v", n, got, order[:n])
+		}
 	}
 }

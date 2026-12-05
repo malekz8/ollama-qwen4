@@ -224,14 +224,11 @@ func (p *prefetcher) rank(probs []float32, rows, t int) (want []int, protect []b
 		return nil, protect
 	}
 	best := map[int]float64{}
-	order := make([]int, e)
 	top := min(e, max(k, p.cfg.N))
+	order := make([]int, 0, top)
 	for row := range rows {
 		prob := probs[row*e : (row+1)*e]
-		for x := range order {
-			order[x] = x
-		}
-		slices.SortStableFunc(order, func(a, b int) int { return cmp.Compare(prob[b], prob[a]) })
+		order = topIndices(prob, top, order[:0])
 		for _, x := range order[:top] {
 			protect[x] = true
 		}
@@ -271,6 +268,28 @@ func (p *prefetcher) rank(probs []float32, rows, t int) (want []int, protect []b
 	return want, protect
 }
 
+// topIndices returns the n indices of prob with the largest values, largest
+// first and ties by index: the first n of a stable descending sort of all
+// indices (cmp.Compare order, so NaN sorts last), in O(len(prob) * n).
+func topIndices(prob []float32, n int, out []int) []int {
+	out = out[:0]
+	for x := range prob {
+		if len(out) == n && cmp.Compare(prob[x], prob[out[n-1]]) <= 0 {
+			continue
+		}
+		j := len(out)
+		for j > 0 && cmp.Compare(prob[x], prob[out[j-1]]) > 0 {
+			j--
+		}
+		if len(out) < n {
+			out = append(out, 0)
+		}
+		copy(out[j+1:], out[j:len(out)-1])
+		out[j] = x
+	}
+	return out
+}
+
 // predict reserves victim slots of the layer after s for the predicted
 // misses and queues their reads (submitted by flush). scores are the
 // evaluated look-ahead probabilities.
@@ -302,7 +321,7 @@ func (p *prefetcher) predict(s *expertSlots, scores *mlx.Array, rows int) {
 			victims = append(victims, slot)
 		}
 	}
-	slices.SortStableFunc(victims, ts.victimOrder)
+	slices.SortStableFunc(victims, ts.victimOrder())
 	n := min(len(want), len(victims))
 	parts := c.store.layers[t].parts
 	for i, x := range want[:n] {
