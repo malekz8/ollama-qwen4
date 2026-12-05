@@ -365,6 +365,42 @@ func (o TeacherForcedOptions) windows() []window {
 	return ws
 }
 
+// RefSpec is what an external scorer (e.g. a bf16 reference on another
+// machine) needs to write a reference file this tool accepts: the scored
+// windows in order and the header fields the file must carry.
+type RefSpec struct {
+	Windows   [][]int32 `json:"windows"`
+	TopK      int       `json:"top_k"`
+	Vocab     int       `json:"vocab"`
+	Positions int       `json:"positions"`
+	Context   int       `json:"context"`
+	Prefill   int       `json:"prefill"`
+	Temp      float64   `json:"temp"`
+	Hash      uint64    `json:"hash"`
+	Magic     string    `json:"magic"`
+	Version   int       `json:"version"`
+}
+
+// Spec returns the RefSpec of o for a vocabulary of vocab tokens, with the
+// defaults Run applies.
+func (o TeacherForcedOptions) Spec(vocab int) RefSpec {
+	if o.Temperature <= 0 {
+		o.Temperature = 1
+	}
+	if o.TopK <= 0 || o.TopK > vocab {
+		o.TopK = vocab
+	}
+	s := RefSpec{TopK: o.TopK, Vocab: vocab, Positions: o.Positions(), Context: o.Context, Prefill: o.Prefill,
+		Temp: o.Temperature, Hash: o.hash(vocab), Magic: refMagic, Version: 1}
+	for _, w := range o.windows() {
+		s.Windows = append(s.Windows, w.ids)
+	}
+	return s
+}
+
+// Vocab is the model's vocabulary size.
+func (t *TeacherForced) Vocab() int { return t.vocab() }
+
 // Positions is the number of scored positions.
 func (o TeacherForcedOptions) Positions() int {
 	n := 0
