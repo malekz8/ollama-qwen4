@@ -218,6 +218,7 @@ func (m *Model) Forward(b *batch.Batch, caches []cache.Layer) (*mlx.Array, *mlx.
 	hidden := expandStreams(embedding, m.Config)
 	splitMark(&splitTimes.Embed, hidden)
 	layerProbe.begin(b.InputIDs.Dim(0) * b.InputIDs.Dim(1))
+	ml := beginMemlog(b.InputIDs.Dim(1))
 	defer layerProbe.end()
 	layerProbe.capture(probeEmbed, hidden)
 	tokens := b.InputIDs.Dim(0) * b.InputIDs.Dim(1)
@@ -238,6 +239,7 @@ func (m *Model) Forward(b *batch.Batch, caches []cache.Layer) (*mlx.Array, *mlx.
 			}
 			hidden = mlx.Add(hidden, layer.PLE.Forward(hidden, b, tokens, m.Config))
 			splitMark(&splitTimes.PLE, hidden)
+			ml.mark(i, "ple")
 			layerProbe.capture(probePLE, hidden)
 		}
 		var c, side cache.Layer
@@ -250,6 +252,7 @@ func (m *Model) Forward(b *batch.Batch, caches []cache.Layer) (*mlx.Array, *mlx.
 		hidden = m.layerScope(func() *mlx.Array {
 			return layer.Forward(hidden, b, c, side, ropePositions, m.Config)
 		})
+		ml.mark(i, "layer")
 		if eagerCache && len(caches) > 0 {
 			// The routing syncs evaluate only what the routers need; the
 			// layer's cache writes (recurrent state copies, verify snapshots,

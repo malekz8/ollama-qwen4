@@ -151,6 +151,20 @@ var indexedBlockAttention = &gpuKernel{
 // intermediate growth.
 const indexedBlockAttentionMinQueryLength = 1024
 
+// indexedBlockGraphMaxBytes bounds the graph path's gathered K/V. The graph
+// copies every query's selected keys and values out of the history and
+// computes in FP32: B*KVH*L*(TopK*BlockSize + BlockSize-1)*D floats for each
+// of K and V. A 512-token prefill chunk of Qwen 4 past the 2,048-token
+// indexer budget gathers ~2 GB per tensor, at each of its 10 sparse layers,
+// which swung wired memory by 3-5 GB per layer on a 16 GB Mac (2026-12-05).
+// Above this size the Metal kernel runs whatever the query length; decode
+// steps and MTP verify forwards (a few MB) keep the graph path.
+const indexedBlockGraphMaxBytes = 64 << 20
+
+func indexedBlockGraphBytes(B, kvHeads, L, topK, blockSize, D int) int64 {
+	return int64(B) * int64(kvHeads) * int64(L) * int64(topK*blockSize+blockSize-1) * int64(D) * 4
+}
+
 func indexedTokenScaledDotProductAttentionGraph(q, k, v, indices, valid *Array, scale float32) *Array {
 	outputType := q.DType()
 	B, queryHeads, L, D := int32(q.Dim(0)), int32(q.Dim(1)), int32(q.Dim(2)), int32(q.Dim(3))
@@ -234,7 +248,9 @@ func IndexedBlockScaledDotProductAttention(q, k, v, blockIndices, queryEnds *Arr
 			q.Dims(), k.Dims(), v.Dims(), blockIndices.Dims(), queryEnds.Dims(),
 		))
 	}
-	if !MetalIsAvailable() || L < indexedBlockAttentionMinQueryLength || blockSize > 32 || D%32 != 0 ||
+	small := L < indexedBlockAttentionMinQueryLength &&
+		indexedBlockGraphBytes(B, kvHeads, L, blockIndices.Dim(2), blockSize, D) <= indexedBlockGraphMaxBytes
+	if !MetalIsAvailable() || small || blockSize > 32 || D%32 != 0 ||
 		q.DType() != k.DType() || q.DType() != v.DType() ||
 		(q.DType() != DTypeBFloat16 && q.DType() != DTypeFloat16) ||
 		blockIndices.DType() != DTypeInt32 || queryEnds.DType() != DTypeInt32 {

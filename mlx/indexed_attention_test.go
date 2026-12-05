@@ -7,6 +7,21 @@ import (
 	"github.com/ollama/ollama/mlx/mlxthread/mlxthreadtest"
 )
 
+// TestIndexedBlockAttentionPath checks the path choice: decode-sized
+// queries keep the graph, a Qwen 4 prefill chunk past the indexer budget
+// (L 512, 512 blocks of 4, D 256, 2 KV heads) takes the Metal kernel.
+func TestIndexedBlockAttentionPath(t *testing.T) {
+	if got := indexedBlockGraphBytes(1, 2, 1, 512, 4, 256); got > indexedBlockGraphMaxBytes {
+		t.Fatalf("decode step gathers %d bytes, above the graph limit", got)
+	}
+	if got := indexedBlockGraphBytes(1, 2, 5, 512, 4, 256); got > indexedBlockGraphMaxBytes {
+		t.Fatalf("verify forward gathers %d bytes, above the graph limit", got)
+	}
+	if got := indexedBlockGraphBytes(1, 2, 512, 512, 4, 256); got <= indexedBlockGraphMaxBytes {
+		t.Fatalf("prefill chunk gathers only %d bytes", got)
+	}
+}
+
 func TestIndexedBlockScaledDotProductAttentionMatchesGraph(t *testing.T) {
 	for _, tc := range []struct {
 		name                          string
@@ -17,6 +32,7 @@ func TestIndexedBlockScaledDotProductAttentionMatchesGraph(t *testing.T) {
 		{"complete blocks", DTypeBFloat16, 32, 64, 4, false},
 		{"bf16 causal tails", DTypeBFloat16, 256, 37, 16, true},
 		{"fp16 causal tails", DTypeFloat16, 256, 37, 16, true},
+		{"short query, large gather", DTypeBFloat16, 256, 2048, 4, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			withMLXThread(t, func(t *mlxthreadtest.T) {
@@ -25,11 +41,14 @@ func TestIndexedBlockScaledDotProductAttentionMatchesGraph(t *testing.T) {
 				}
 				Scoped(func() {
 					const (
-						batch       = 2
-						queryHeads  = 4
-						kvHeads     = 2
-						queryLength = indexedBlockAttentionMinQueryLength
+						batch      = 2
+						queryHeads = 4
+						kvHeads    = 2
 					)
+					queryLength := indexedBlockAttentionMinQueryLength
+					if tc.keyLength >= 2048 {
+						queryLength = 64 // below the length cutoff; the gather size picks the kernel
+					}
 					keyLength, headDim, blockSize := tc.keyLength, tc.headDim, tc.blockSize
 					topK := keyLength / blockSize
 
