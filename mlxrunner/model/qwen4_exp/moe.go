@@ -159,6 +159,8 @@ func loadExpertGlobalScale(tensors map[string]*mlx.Array, base string, experts i
 func (m *sparseMoE) Forward(x *mlx.Array, cfg *Config) *mlx.Array {
 	indices, scores := m.route(x, cfg)
 	splitMark(&splitTimes.Router, indices, scores)
+	layerProbe.capture(probeRouterIdx, indices)
+	layerProbe.capture(probeRouterScore, scores)
 	if m.routeCounts != nil {
 		m.countRoutes(indices)
 	}

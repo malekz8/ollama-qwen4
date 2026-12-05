@@ -217,12 +217,16 @@ func (m *Model) Forward(b *batch.Batch, caches []cache.Layer) (*mlx.Array, *mlx.
 	}
 	hidden := expandStreams(embedding, m.Config)
 	splitMark(&splitTimes.Embed, hidden)
+	layerProbe.begin(b.InputIDs.Dim(0) * b.InputIDs.Dim(1))
+	defer layerProbe.end()
+	layerProbe.capture(probeEmbed, hidden)
 	tokens := b.InputIDs.Dim(0) * b.InputIDs.Dim(1)
 	if m.experts != nil {
 		m.experts.beginForward(b.InputIDs.Dim(0), b.InputIDs.Dim(1))
 	}
 
 	for i, layer := range m.Layers {
+		layerProbe.setLayer(i)
 		if layer.PLE != nil {
 			var tokens engramState
 			if len(caches) > 0 {
@@ -234,6 +238,7 @@ func (m *Model) Forward(b *batch.Batch, caches []cache.Layer) (*mlx.Array, *mlx.
 			}
 			hidden = mlx.Add(hidden, layer.PLE.Forward(hidden, b, tokens, m.Config))
 			splitMark(&splitTimes.PLE, hidden)
+			layerProbe.capture(probePLE, hidden)
 		}
 		var c, side cache.Layer
 		if len(caches) > 0 {
@@ -359,6 +364,7 @@ func (m *Model) loadLayer(linears model.LinearFactory, tensors map[string]*mlx.A
 func (l *Layer) Forward(x *mlx.Array, b *batch.Batch, c, side cache.Layer, ropePositions *mlx.Array, cfg *Config) *mlx.Array {
 	branch, state := l.AttentionConnection.Prepare(x, cfg)
 	splitMark(&splitTimes.AttnPrep, branch)
+	layerProbe.capture(probeAttnPrep, branch)
 	if l.Linear != nil {
 		branch = l.Linear.Forward(branch, b, c, cfg)
 		splitMark(&splitTimes.DeltaNet, branch)
@@ -366,8 +372,10 @@ func (l *Layer) Forward(x *mlx.Array, b *batch.Batch, c, side cache.Layer, ropeP
 		branch = l.Attention.Forward(branch, b, c, side, ropePositions, cfg)
 		splitMark(&splitTimes.QSA, branch)
 	}
+	layerProbe.capture(probeMixer, branch)
 	x = l.AttentionConnection.Inject(state, branch, cfg)
 	splitMark(&splitTimes.AttnInject, x)
+	layerProbe.capture(probeAttnInject, x)
 
 	if s := l.MoE.Slots; s != nil {
 		// The router look-ahead estimates the next layer's MoE input from
@@ -376,9 +384,12 @@ func (l *Layer) Forward(x *mlx.Array, b *batch.Batch, c, side cache.Layer, ropeP
 	}
 	branch, state = l.MLPConnection.Prepare(x, cfg)
 	splitMark(&splitTimes.MLPPrep, branch)
+	layerProbe.capture(probeMLPPrep, branch)
 	branch = l.MoE.Forward(branch, cfg)
 	splitMark(&splitTimes.Experts, branch)
+	layerProbe.capture(probeMoE, branch)
 	x = l.MLPConnection.Inject(state, branch, cfg)
 	splitMark(&splitTimes.MLPInject, x)
+	layerProbe.capture(probeMLPInject, x)
 	return x
 }
