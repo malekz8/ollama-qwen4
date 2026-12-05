@@ -302,7 +302,7 @@ func ramGate(o options, tf *qwen4_exp.TeacherForced, ctx, block int) (gate, erro
 	// The floor is the measured dense weights; an embedding read from the
 	// SSD leaves them.
 	dense := max(fixed-mtp, int64(denseFloor)-tf.EmbedSSDBytes())
-	mtp = max(mtp, int64(mtpFloor))
+	mtp = max(mtp, int64(mtpFloor)) - tf.MTPFreedBytes()
 	g := gate{
 		fixed: dense + mtp, budget: tf.BudgetBytes(), mlxCache: tf.MLXCacheBytes(), kv: tf.KVBytes(ctx + block),
 		scratch: int64(o.scratchMB * 1e6), margin: int64(o.marginGB * 1e9),

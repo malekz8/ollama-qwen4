@@ -125,6 +125,26 @@ func (t *TeacherForced) EmbedSSDBytes() int64 {
 	return n
 }
 
+// MTPFreedBytes is the part of the MTP head's routed expert banks that
+// OLLAMA_QWEN4_MTP_EXPERTS leaves unloaded (the bank bytes times the share of
+// experts dropped), else 0.
+func (t *TeacherForced) MTPFreedBytes() int64 {
+	if t.root == nil || t.m.MTP == nil || t.m.MTP.Layer == nil || t.m.MTP.Layer.MoE == nil || t.m.MTP.Layer.MoE.GateUp == nil {
+		return 0
+	}
+	kept, all := t.m.MTP.Layer.MoE.GateUp.Weight.Dim(0), int(t.m.NumExperts)
+	if kept >= all {
+		return 0
+	}
+	var bank int64
+	for _, layer := range t.root.Manifest.TensorLayers() {
+		if strings.HasPrefix(layer.Name, "mtp.layers.0.mlp.experts.") {
+			bank += layer.Size
+		}
+	}
+	return bank * int64(all-kept) / int64(all)
+}
+
 // BudgetBytes is the resident expert budget.
 func (t *TeacherForced) BudgetBytes() int64 { return t.m.experts.cfg.BudgetBytes }
 
