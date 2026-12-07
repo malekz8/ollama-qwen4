@@ -39,6 +39,9 @@ type ExpertPolicy struct {
 	// policy draft (expert_draft_rows.go).
 	block int
 	draft draftRowPolicy
+	// adapter runs every forward of the policy with this runtime LoRA
+	// (+lora=NAME); the reference always runs without one.
+	adapter string
 }
 
 // ParseExpertPolicy reads exact, fast[:...] or <rule>:<tau>[:renorm], each
@@ -63,6 +66,10 @@ func ParseExpertPolicy(spec string) (ExpertPolicy, error) {
 			rough = o[len("rough"):]
 		case strings.HasPrefix(o, "share"):
 			share = o[len("share"):]
+		case strings.HasPrefix(o, "lora="):
+			if p.adapter = o[len("lora="):]; p.adapter == "" {
+				return p, fmt.Errorf("policy %q: want +lora=NAME", spec)
+			}
 		case strings.HasPrefix(o, "v") && strings.Contains(o, "="):
 			if p.mode != expertModeThreshold {
 				return p, fmt.Errorf("policy %q: per-visit taus (+vA-B=tau) need a threshold policy", spec)
@@ -80,7 +87,7 @@ func ParseExpertPolicy(spec string) (ExpertPolicy, error) {
 				}
 			}
 		default:
-			return p, fmt.Errorf("policy %q: unknown option %q (want +blockK, +draftT, +roughM, +shareS, +vA-B=tau)", spec, o)
+			return p, fmt.Errorf("policy %q: unknown option %q (want +blockK, +draftT, +roughM, +shareS, +vA-B=tau, +lora=NAME)", spec, o)
 		}
 	}
 	if (draftTau != "" || rough != "") && (p.block == 0 || p.mode != expertModeThreshold) {
@@ -160,6 +167,9 @@ func (p ExpertPolicy) String() string {
 		if p.draft.Share > 0 {
 			s += "+share" + strconv.FormatFloat(p.draft.Share, 'g', -1, 64)
 		}
+	}
+	if p.adapter != "" {
+		s += "+lora=" + p.adapter
 	}
 	return s
 }
@@ -1043,6 +1053,14 @@ func firstRough(rough []bool) int {
 func (t *TeacherForced) runPolicy(o TeacherForcedOptions, h refHeader, p ExpertPolicy) (PolicyResult, error) {
 	if err := t.m.SetExpertPolicy(p); err != nil {
 		return PolicyResult{}, err
+	}
+	if p.adapter != "" {
+		layout, _, err := t.m.AdapterLayout(p.adapter)
+		if err != nil {
+			return PolicyResult{}, err
+		}
+		t.m.kldLayout = layout
+		defer func() { t.m.kldLayout = nil }()
 	}
 	t.block, t.verifyForwards, t.keptTokens, t.verifyRows, t.roughRows = p.block, 0, 0, 0, 0
 	defer func() { t.block = 0 }()

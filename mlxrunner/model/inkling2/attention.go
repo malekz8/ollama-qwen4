@@ -20,9 +20,10 @@ type selfAttention struct {
 	rmsEpsilon                float32
 	qkClip, relativeClip      float32
 	logFloor, logAlpha        float32
-	// LoRA is the layer's runtime adapter side path (lora.go), nil without one.
-	// Exported so mlx.Collect keeps its arrays past the load scope.
-	LoRA *attentionLoRA
+	// LoRA holds the layer's runtime adapter side paths (lora.go), one per
+	// loaded adapter, empty without any. Exported so mlx.Collect keeps their
+	// arrays past the load scope.
+	LoRA attentionLoRAs
 }
 
 func (a selfAttention) forward(qInput, kInput, vInput *mlx.Array, b *batch.Batch, kvCache, keyCache, valueCache cache.Layer) *mlx.Array {

@@ -24,10 +24,15 @@ import (
 // skip the side path entirely, so a request without it is bit-identical to a
 // build without adapters.
 //
-// The adapter file is a llama.cpp LoRA GGUF (convert_lora_to_gguf.py) for
-// the inkling2_loop architecture: blk.N.attn_{q,k,v,output}.weight.lora_{a,b}
-// over the 24 physical layers. Looped layers share their adapter across
-// visits, as they share their weights.
+// An adapter is a llama.cpp LoRA GGUF (convert_lora_to_gguf.py) for the
+// inkling2_loop architecture (blk.N.attn_{q,k,v,output}.weight.lora_{a,b}),
+// or a PEFT directory / adapter_model.safetensors over the checkpoint's own
+// module names (language_model.layers.N.attn.{wq_du,wk_dv,wv_dv,wo_ud,
+// gate_attn,wr_du}, read by readPEFTAdapter), over the 24 physical layers.
+// Looped layers share their adapter across visits, as they share their
+// weights. Internally every attention matrix goes by its GGUF-style name;
+// gate_attn and wr_du, which llama.cpp has no LoRA name for, are attn_gate and
+// attn_rel.
 
 // loraPair is one projection's side path: x[.., in] @ A [in, r] @ B [r, out].
 // The adapter's scale alpha/r is folded into B.
@@ -39,15 +44,28 @@ func (p *loraPair) delta(x *mlx.Array) *mlx.Array {
 	return x.AsType(mlx.DTypeBFloat16).Matmul(p.A).Matmul(p.B)
 }
 
-// attentionLoRA holds one layer's adapter for the query, key, value and
-// output projections; nil pairs are not adapted. QKV concatenates the q, k
-// and v A matrices for layers whose three inputs are one array.
+// attentionLoRA holds one layer's adapter for the attention projections; nil
+// pairs are not adapted. In concatenates the A matrices of the input-side
+// pairs (query, relative, gate, key, value, in that order) for layers whose
+// q, k and v inputs are one array, so one matmul serves them all.
 type attentionLoRA struct {
-	id                 int
-	Query, Key, Value  *loraPair
-	Output             *loraPair
-	QKV                *mlx.Array
-	queryRank, keyRank int
+	id                        int
+	Query, Key, Value, Output *loraPair
+	Relative, Gate            *loraPair
+	In                        *mlx.Array
+}
+
+// inputPairs lists the input-side pairs in In's order with the projected
+// slot each one adds to (projectGrouped's order in forward) and its input
+// (0 query input, 1 key input, 2 value input).
+func (l *attentionLoRA) inputPairs() []struct {
+	pair       *loraPair
+	slot, from int
+} {
+	return []struct {
+		pair       *loraPair
+		slot, from int
+	}{{l.Query, 0, 0}, {l.Relative, 1, 0}, {l.Gate, 3, 0}, {l.Key, 4, 1}, {l.Value, 6, 2}}
 }
 
 // adapterLayout is the Batch.Layout value of a row that runs an adapter.
@@ -66,29 +84,17 @@ type loadedAdapter struct {
 // rowMask reports which batch rows run adapter id: all, none, or a
 // [rows, 1, 1] BF16 0/1 mask for a mix.
 func rowMask(b *batch.Batch, id, rows int) (all, none bool, mask *mlx.Array) {
-	if b == nil || len(b.Layout) == 0 {
-		return false, true, nil
+	all, none, on := adapterRows(b, id, rows)
+	if all || none {
+		return all, none, nil
 	}
-	on := make([]float32, rows)
-	count := 0
-	for i := 0; i < rows && i < len(b.Layout); i++ {
-		if l, ok := b.Layout[i].(adapterLayout); ok && l.id == id {
-			on[i] = 1
-			count++
+	values := make([]float32, rows)
+	for i, v := range on {
+		if v {
+			values[i] = 1
 		}
 	}
-	// A one-row layout stamps every row of a single request's forward
-	// (draft verify rows share the request's layout).
-	if len(b.Layout) == 1 && count == 1 {
-		return true, false, nil
-	}
-	switch count {
-	case 0:
-		return false, true, nil
-	case rows:
-		return true, false, nil
-	}
-	return false, false, mlx.FromValues(on, rows, 1, 1).AsType(mlx.DTypeBFloat16)
+	return false, false, mlx.FromValues(values, rows, 1, 1).AsType(mlx.DTypeBFloat16)
 }
 
 func addDelta(y, d, mask *mlx.Array) *mlx.Array {
@@ -98,8 +104,9 @@ func addDelta(y, d, mask *mlx.Array) *mlx.Array {
 	return y.Add(d.AsType(y.DType()))
 }
 
-// applyInputs adds the q, k and v side paths to the projected p (p[0] query,
-// p[4] key, p[6] value, as projectGrouped orders them in forward).
+// applyInputs adds the input-side side paths to the projected p (p[0] query,
+// p[1] relative, p[3] gate, p[4] key, p[6] value, as projectGrouped orders
+// them in forward).
 func (l *attentionLoRA) applyInputs(p []*mlx.Array, qIn, kIn, vIn *mlx.Array, b *batch.Batch) {
 	if l == nil {
 		return
@@ -108,27 +115,45 @@ func (l *attentionLoRA) applyInputs(p []*mlx.Array, qIn, kIn, vIn *mlx.Array, b 
 	if none {
 		return
 	}
-	if l.QKV != nil && qIn == kIn && kIn == vIn && l.Query != nil && l.Key != nil && l.Value != nil {
-		h := qIn.AsType(mlx.DTypeBFloat16).Matmul(l.QKV)
-		r0, r1 := l.queryRank, l.queryRank+l.keyRank
-		last := h.Dim(len(h.Dims()) - 1)
-		hq := h.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(0, r0))
-		hk := h.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(r0, r1))
-		hv := h.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(r1, last))
-		p[0] = addDelta(p[0], hq.Matmul(l.Query.B), mask)
-		p[4] = addDelta(p[4], hk.Matmul(l.Key.B), mask)
-		p[6] = addDelta(p[6], hv.Matmul(l.Value.B), mask)
+	pairs := l.inputPairs()
+	if l.In != nil && qIn == kIn && kIn == vIn {
+		h := qIn.AsType(mlx.DTypeBFloat16).Matmul(l.In)
+		off := 0
+		for _, ip := range pairs {
+			if ip.pair == nil {
+				continue
+			}
+			r := ip.pair.A.Dim(1)
+			hs := h.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(off, off+r))
+			p[ip.slot] = addDelta(p[ip.slot], hs.Matmul(ip.pair.B), mask)
+			off += r
+		}
 		return
 	}
-	if l.Query != nil {
-		p[0] = addDelta(p[0], l.Query.delta(qIn), mask)
+	inputs := []*mlx.Array{qIn, kIn, vIn}
+	for _, ip := range pairs {
+		if ip.pair != nil {
+			p[ip.slot] = addDelta(p[ip.slot], ip.pair.delta(inputs[ip.from]), mask)
+		}
 	}
-	if l.Key != nil {
-		p[4] = addDelta(p[4], l.Key.delta(kIn), mask)
+}
+
+// attentionLoRAs is one layer's side paths, one per loaded adapter. A row
+// runs at most one adapter: each side path masks the rows stamped with its
+// own id and skips itself when none are.
+type attentionLoRAs []*attentionLoRA
+
+func (ls attentionLoRAs) applyInputs(p []*mlx.Array, qIn, kIn, vIn *mlx.Array, b *batch.Batch) {
+	for _, l := range ls {
+		l.applyInputs(p, qIn, kIn, vIn, b)
 	}
-	if l.Value != nil {
-		p[6] = addDelta(p[6], l.Value.delta(vIn), mask)
+}
+
+func (ls attentionLoRAs) applyOutput(y, x *mlx.Array, b *batch.Batch) *mlx.Array {
+	for _, l := range ls {
+		y = l.applyOutput(y, x, b)
 	}
+	return y
 }
 
 // applyOutput adds the output projection's side path.
@@ -169,22 +194,75 @@ func adapterSalt(name string) uint32 {
 	return h.Sum32() | 1<<31
 }
 
-// loadLoRAFromEnv reads OLLAMA_INKLING_LORA: "name=path" (one adapter; the
-// name is what requests pass as options.adapter).
+// loadLoRAFromEnv reads OLLAMA_INKLING_LORA: "name=path[,name=path...]".
+// The names are what requests pass as options.adapter.
 func (m *targetModel) loadLoRAFromEnv() error {
 	spec := strings.TrimSpace(os.Getenv("OLLAMA_INKLING_LORA"))
 	if spec == "" || spec == "off" {
 		return nil
 	}
-	name, path, ok := strings.Cut(spec, "=")
-	if !ok || name == "" || path == "" {
-		return fmt.Errorf("OLLAMA_INKLING_LORA=%q: want name=path", spec)
-	}
-	tensors, alpha, err := readLoRAGGUF(path)
+	entries, err := parseLoRASpec(spec)
 	if err != nil {
-		return fmt.Errorf("load Inkling2 adapter %q: %w", name, err)
+		return err
 	}
-	return m.attachLoRA(name, tensors, alpha)
+	for _, e := range entries {
+		var tensors map[string]loraTensor
+		var alpha float32
+		var err error
+		var plan *expertLoRAPlan
+		if isPEFTPath(e.path) {
+			tensors, alpha, err = readPEFTAdapter(e.path)
+			if err == nil {
+				if p := m.expertLoRA; p != nil && p.name == e.name && p.path == e.path {
+					plan = p
+				} else if p, err = planExpertLoRA(e.name, e.path, m.config); err == nil && p != nil {
+					err = fmt.Errorf("its expert LoRAs were not prepared before the weights loaded")
+				}
+			}
+		} else {
+			tensors, alpha, err = readLoRAGGUF(e.path)
+		}
+		if err != nil {
+			return fmt.Errorf("load Inkling2 adapter %q: %w", e.name, err)
+		}
+		if plan != nil {
+			err = m.attachExpertLoRA(plan, tensors, alpha)
+		} else {
+			err = m.attachLoRA(e.name, tensors, alpha)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+type loraSpecEntry struct{ name, path string }
+
+// parseLoRASpec splits "name=path,name=path" (paths may not contain commas).
+func parseLoRASpec(spec string) ([]loraSpecEntry, error) {
+	var out []loraSpecEntry
+	seen := map[string]bool{}
+	for _, part := range strings.Split(spec, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		name, path, ok := strings.Cut(part, "=")
+		name, path = strings.TrimSpace(name), strings.TrimSpace(path)
+		if !ok || name == "" || path == "" {
+			return nil, fmt.Errorf("OLLAMA_INKLING_LORA entry %q: want name=path", part)
+		}
+		if seen[name] {
+			return nil, fmt.Errorf("OLLAMA_INKLING_LORA: adapter %q listed twice", name)
+		}
+		seen[name] = true
+		out = append(out, loraSpecEntry{name, path})
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("OLLAMA_INKLING_LORA=%q: no adapters", spec)
+	}
+	return out, nil
 }
 
 // loraTensor is one adapter matrix in row-major [rows, cols] F32 values.
@@ -196,12 +274,19 @@ type loraTensor struct {
 // attachLoRA installs an adapter given its GGUF-named tensors. alpha 0 means
 // alpha == rank (scale 1).
 func (m *targetModel) attachLoRA(name string, tensors map[string]loraTensor, alpha float32) error {
-	if len(m.adapters) > 0 {
-		return fmt.Errorf("only one adapter is supported, %q is already loaded", m.adapters[0].name)
+	for _, a := range m.adapters {
+		if a.name == name {
+			return fmt.Errorf("adapter %q is already loaded", name)
+		}
 	}
 	id := len(m.adapters) + 1
 	used := 0
 	hidden := m.config.HiddenSize
+	type pendingLoRA struct {
+		attn *selfAttention
+		lora *attentionLoRA
+	}
+	var pending []pendingLoRA
 	for i := range m.Layers {
 		a := &m.Layers[i].Attention
 		l := &attentionLoRA{id: id}
@@ -214,6 +299,8 @@ func (m *targetModel) attachLoRA(name string, tensors map[string]loraTensor, alp
 			{"attn_k", &l.Key, hidden, a.kvHeads * a.headDim},
 			{"attn_v", &l.Value, hidden, a.kvHeads * a.headDim},
 			{"attn_output", &l.Output, a.heads * a.headDim, hidden},
+			{"attn_gate", &l.Gate, hidden, int(a.Gate.OutputDim())},
+			{"attn_rel", &l.Relative, hidden, int(a.Relative.OutputDim())},
 		}
 		any := false
 		for _, tg := range targets {
@@ -249,16 +336,26 @@ func (m *targetModel) attachLoRA(name string, tensors map[string]loraTensor, alp
 		if !any {
 			continue
 		}
-		if l.Query != nil && l.Key != nil && l.Value != nil {
-			l.queryRank, l.keyRank = l.Query.A.Dim(1), l.Key.A.Dim(1)
-			l.QKV = mlx.ScopedEval(func() []*mlx.Array {
-				return []*mlx.Array{mlx.Contiguous(mlx.Concatenate([]*mlx.Array{l.Query.A, l.Key.A, l.Value.A}, 1), false)}
+		var as []*mlx.Array
+		for _, ip := range l.inputPairs() {
+			if ip.pair != nil {
+				as = append(as, ip.pair.A)
+			}
+		}
+		if len(as) >= 2 {
+			l.In = mlx.ScopedEval(func() []*mlx.Array {
+				return []*mlx.Array{mlx.Contiguous(mlx.Concatenate(as, 1), false)}
 			})[0]
 		}
-		a.LoRA = l
+		pending = append(pending, pendingLoRA{a, l})
 	}
 	if used != len(tensors) {
 		return fmt.Errorf("adapter has %d tensors, %d match Inkling2 attention projections", len(tensors), used)
+	}
+	// Install only once the whole adapter is valid, so a bad file leaves the
+	// adapters already loaded untouched.
+	for _, p := range pending {
+		p.attn.LoRA = append(p.attn.LoRA, p.lora)
 	}
 	m.adapters = append(m.adapters, loadedAdapter{id: id, name: name, salt: adapterSalt(name)})
 	return nil

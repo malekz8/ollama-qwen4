@@ -21,6 +21,10 @@ type expertSlots struct {
 	cache        *expertCache
 	layer, slots int
 	gateUp, down expertBank
+	// loraNarrow and loraWide are the expert LoRA slot banks (nil without an
+	// expert-covering adapter), [slots, units*rank, width or hidden] BF16;
+	// a slot holds the LoRA slice of the expert in it.
+	loraNarrow, loraWide *mlx.Array
 
 	slotExpert []int // expert in each slot, -1 if empty
 	expertSlot []int // slot of each expert, -1 if not resident
@@ -90,8 +94,9 @@ func (s *expertSlots) syncMaps() {
 	})
 }
 
+// arrays lists the slot banks in part order; absent LoRA parts are nil.
 func (s *expertSlots) arrays() [expertParts]*mlx.Array {
-	return [expertParts]*mlx.Array{s.gateUp.Weight, s.gateUp.BlockScales, s.gateUp.tail(), s.down.Weight, s.down.BlockScales, s.down.tail()}
+	return [expertParts]*mlx.Array{s.gateUp.Weight, s.gateUp.BlockScales, s.gateUp.tail(), s.down.Weight, s.down.BlockScales, s.down.tail(), s.loraNarrow, s.loraWide}
 }
 
 func (s *expertSlots) idle() bool {
@@ -111,6 +116,9 @@ func (s *expertSlots) writeSlot(slot int, parts [expertParts][]byte) {
 	mlx.Scoped(func() {
 		for i, arr := range s.arrays() {
 			t := tensors[i]
+			if arr == nil || t.stride == 0 {
+				continue
+			}
 			var before uintptr
 			if s.cache.checkInPlace {
 				before = arr.DataPointer()
@@ -581,6 +589,9 @@ func (s *expertSlots) slotViews() ([expertParts][]byte, bool) {
 	}
 	tensors := s.cache.store.layers[s.layer].tensors()
 	for i, arr := range s.arrays() {
+		if arr == nil || tensors[i].stride == 0 {
+			continue
+		}
 		v := arr.HostView()
 		if v == nil || int64(len(v)) != int64(len(s.slotExpert))*tensors[i].stride {
 			return views, false
@@ -773,8 +784,7 @@ func (s *expertSlots) routeOutputs(e routedExperts, flat, weights *mlx.Array, id
 	indices := mlx.FromValues(slotIDs, b, 1)
 	inputRows := mlx.FromValues(tokenRows, b)
 	scores := mlx.Take(weights.Reshape(-1), mlx.FromValues(pairs, b), 0).Reshape(b, 1)
-	weighted := e.gateUpInput(flat, indices, inputRows, scores, grouped)
-	down := e.downProject(weighted, indices, grouped).Reshape(b, flat.Dim(1))
+	down := e.routes(flat, indices, inputRows, scores, grouped).Reshape(b, flat.Dim(1))
 	if b > n {
 		down = down.Slice(mlx.Slice(0, n), mlx.Slice())
 	}

@@ -241,8 +241,17 @@ func (c *expertCache) attach(m *targetModel) error {
 	n := len(m.Layers)
 	perExpert := make([]int64, n)
 	weights := make([]float64, n)
+	// budgetBytes is what one slot counts against the budget: the expert and
+	// its LoRA slices (OLLAMA_INKLING_LORA_EXPERT_BUDGET=shared), or the expert
+	// alone when the LoRA banks come on top (the default).
+	budgetBytes := make([]int64, n)
+	loraExtra := expertLoRABudgetExtra()
 	for l := range n {
 		perExpert[l] = c.store.layers[l].bytes()
+		budgetBytes[l] = perExpert[l]
+		if loraExtra {
+			budgetBytes[l] -= c.store.layers[l].loraBytes()
+		}
 		for _, visit := range m.plan {
 			if visit.layer == l {
 				weights[l]++
@@ -260,7 +269,7 @@ func (c *expertCache) attach(m *targetModel) error {
 	if p := c.cfg.Plan; p != nil && p.Experts != 0 && p.Experts != c.experts {
 		return fmt.Errorf("Inkling2 expert plan is for %d experts, the model has %d", p.Experts, c.experts)
 	}
-	slots, err := allocateSlots(perExpert, weights, c.cfg.BudgetBytes, c.experts, c.topK)
+	slots, err := allocateSlots(budgetBytes, weights, c.cfg.BudgetBytes, c.experts, c.topK)
 	if err != nil {
 		return err
 	}
@@ -269,7 +278,7 @@ func (c *expertCache) attach(m *targetModel) error {
 		return err
 	}
 	var hosts [expertParts][]byte
-	var total int64
+	var total, loraTotal int64
 	for l := range n {
 		order, pinned := slotOrder(c.cfg.Plan.layer(l), c.experts, slots[l])
 		src := c.store.layers[l]
@@ -292,18 +301,25 @@ func (c *expertCache) attach(m *targetModel) error {
 			return err
 		}
 		arrays := make([]*mlx.Array, expertParts)
+		live := []*mlx.Array{}
 		for i, t := range tensors {
+			if t.stride == 0 {
+				continue
+			}
 			arrays[i] = mlx.FromBytes(parts[i], t.dtype, append([]int{slots[l]}, t.dims...)...)
+			live = append(live, arrays[i])
 		}
 		s := newExpertSlots(c, l, slots[l], order, pinned)
 		s.gateUp = slotBank(src.gateUp, arrays[0:3], weightOnly)
 		s.down = slotBank(src.down, arrays[3:6], weightOnly)
+		s.loraNarrow, s.loraWide = arrays[6], arrays[7]
 		ffn := &m.Layers[l].FeedForward
 		ffn.GateUp, ffn.Down, ffn.Slots = s.gateUp, s.down, s
 		c.layers = append(c.layers, s)
 		total += int64(slots[l]) * perExpert[l]
+		loraTotal += int64(slots[l]) * src.loraBytes()
 		// Materialize each layer before the next reuses the host buffers.
-		mlx.Eval(append(arrays, s.Map, s.Mask, s.Absent)...)
+		mlx.Eval(append(live, s.Map, s.Mask, s.Absent)...)
 	}
 	all := 0
 	for l := range n {
@@ -319,6 +335,15 @@ func (c *expertCache) attach(m *targetModel) error {
 		full += b * int64(c.experts)
 	}
 	c.openTrace(m)
+	if loraTotal > 0 {
+		budget := "shared"
+		if loraExtra {
+			budget = "extra"
+		}
+		slog.Info("Inkling2 expert LoRA slot banks", "budget", budget, "lora_mb", float64(loraTotal)/1e6,
+			"expert_mb", float64(total-loraTotal)/1e6, "resident_mb", float64(total)/1e6,
+			"budget_mb", float64(c.cfg.BudgetBytes)/1e6, "slots", all)
+	}
 	slog.Info("Inkling2 SSD expert cache", "mode", c.cfg.Mode.String(), "slots", slots,
 		"resident_mb", float64(total)/1e6, "all_experts_mb", float64(full)/1e6,
 		"budget_mb", float64(c.cfg.BudgetBytes)/1e6, "route_log", c.cfg.RouteLog,

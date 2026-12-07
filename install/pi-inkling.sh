@@ -4,7 +4,12 @@
 #   cd ~/code/myproject && ~/path/to/ollama-inkling/install/pi-inkling.sh          # interactive
 #   pi-inkling.sh -p "add a --verbose flag to main.py"                               # one-shot; args go to pi
 #   MODEL=inkling2-mini:oq25e pi-inkling.sh                                          # another tag (oQ2.5e)
+#   EFFORT=high pi-inkling.sh                                                        # reasoning effort
 #
+# Reasoning effort (EFFORT: none, low, medium or high; default none) also picks the Pi LoRA the service
+# loaded (pi-inkling-adapter.ts): none -> pi-preview (harness-hub's preview, trained at none), high -> pi
+# (the final pi-adapted, trained at high); other efforts run without one unless INKLING_PI_ADAPTERS
+# (JSON effort -> name) lists them.
 # Pi gets its own config dir (~/.pi/inkling), so your normal ~/.pi/agent setup and keys are untouched.
 # Sandbox (sandbox-exec): writes only to the current folder, ~/.pi/inkling and temp dirs; network only to
 # localhost (no direct internet, no npm installs; web_search/web_fetch go through the fork's server, see
@@ -21,6 +26,9 @@ curl -sf "http://$host/api/version" >/dev/null || { echo "the Inkling service is
 [[ "$project" == "$HOME" || "$project" == "/" ]] && { echo "run this from a project folder, not $project" >&2; exit 1; }
 
 mkdir -p "$dir/extensions"
+cp "${0:A:h}/pi-inkling-adapter.ts" "$dir/extensions/inkling-adapter.ts"
+effort="${EFFORT:-none}"
+case "$effort" in none) thinking=off ;; low|medium|high) thinking="$effort" ;; *) echo "EFFORT must be none, low, medium or high" >&2; exit 1 ;; esac
 # web_search / web_fetch through the fork's server (DuckDuckGo; public pages only). WEB=0 leaves them out.
 # A service built before the web tools has no /api/inkling/web_*: leave them out there too.
 has_web=$(curl -sf "http://$host/api/inkling/settings" | grep -c '"OLLAMA_INKLING_WEB"' || true)
@@ -43,8 +51,8 @@ json.dump({"providers": {"inkling": {
     open(path, "w"), indent=2)
 EOF
 
-args=(--provider inkling --model "$model" "$@")
-export PI_CODING_AGENT_DIR="$dir" PI_OFFLINE=1 PI_TELEMETRY=0 INKLING_HOST="$host"
+args=(--provider inkling --model "$model" --thinking "$thinking" "$@")
+export PI_CODING_AGENT_DIR="$dir" PI_OFFLINE=1 PI_TELEMETRY=0 INKLING_HOST="$host" INKLING_PI_ADAPTERS="${INKLING_PI_ADAPTERS:-}"
 if [[ "${SANDBOX:-1}" == 0 ]]; then
   exec pi "${args[@]}"
 fi

@@ -2,6 +2,7 @@ package inkling2
 
 import (
 	"github.com/ollama/ollama/mlx"
+	"github.com/ollama/ollama/mlxrunner/batch"
 	"github.com/ollama/ollama/mlxrunner/nn"
 )
 
@@ -159,13 +160,20 @@ type routedExperts struct {
 	// Slots is set when the banks above hold only some experts of an oQ
 	// checkpoint (the SSD expert cache); the gathers then run on slot ids.
 	Slots *expertSlots
+
+	// LoRA is the expert-covering adapter's side path (lora_experts.go), nil
+	// without one; lv is its state for the running visit.
+	LoRA *ExpertLoRA
+	lv   *loraVisit
 }
 
 // forward routes x through the experts. pass is the loop pass of the layer
-// visit (0 outside the looped core).
-func (e routedExperts) forward(x *mlx.Array, pass int) *mlx.Array {
+// visit (0 outside the looped core); b's layout selects the rows that run an
+// expert adapter.
+func (e routedExperts) forward(x *mlx.Array, pass int, b *batch.Batch) *mlx.Array {
 	batch, tokens, width := x.Dim(0), x.Dim(1), x.Dim(2)
 	flat := x.Reshape(batch*tokens, width)
+	e.lv = e.LoRA.visit(b, batch, tokens, flat)
 	router := nn.Linear{Weight: e.Router.AsType(mlx.DTypeFloat32)}
 	routerInput := flat.AsType(mlx.DTypeFloat32)
 	if tokens <= shortTargetRows {
@@ -205,12 +213,24 @@ func (e routedExperts) combine(flat, indices, weights *mlx.Array, grouped bool) 
 		indices = mlx.Take(flatIndices, order, 0).Reshape(-1, 1)
 		weights = mlx.Take(weights.Reshape(-1), order, 0).Reshape(-1, 1)
 	}
-	weighted := e.gateUpInput(flat, indices, inputRows, weights, grouped)
-	down := e.downProject(weighted, indices, grouped)
+	down := e.routes(flat, indices, inputRows, weights, grouped)
 	if grouped {
 		down = mlx.Take(down.Reshape(-1, width), inverse, 0).Reshape(rows, e.topK, width)
 	}
 	return mlx.Sum(down, 1, false).AsType(flat.DType())
+}
+
+// routes is the FP32 down projection of a gather's routes (gateUpInput then
+// downProject), with the expert adapter's side path on the routes of the rows
+// that run it.
+func (e routedExperts) routes(flat, indices, inputRows, scores *mlx.Array, grouped bool) *mlx.Array {
+	d := e.lv.routes(indices, inputRows, grouped)
+	weighted := e.gateUpInputWith(flat, indices, inputRows, scores, grouped, d)
+	down := e.downProject(weighted, indices, grouped)
+	if d == nil {
+		return down
+	}
+	return d.addDown(down, weighted)
 }
 
 // downProject is the down projection of the weighted SwiGLU rows in FP32,
@@ -230,6 +250,13 @@ func (e routedExperts) downProject(weighted, indices *mlx.Array, grouped bool) *
 // Fuse the checkpoint's NVFP4 outer scale, projection rounding and SwiGLU
 // pointwise operations after the Metal gather.
 func (e routedExperts) gateUpInput(flat, indices, inputRows, scores *mlx.Array, grouped bool) *mlx.Array {
+	return e.gateUpInputWith(flat, indices, inputRows, scores, grouped, nil)
+}
+
+// gateUpInputWith is gateUpInput with d's gate and up deltas added to the
+// pre-activations of d's routes (nil d: none). The plain routes of a mixed
+// gather keep the plain epilogue, so they are unchanged.
+func (e routedExperts) gateUpInputWith(flat, indices, inputRows, scores *mlx.Array, grouped bool, d *routeLoRA) *mlx.Array {
 	x := flat.ExpandDims(1).ExpandDims(1)
 	// A slot bank (SSD expert cache) holds fewer than the 128 experts; its
 	// global scales are indexed by slot like its codes.
@@ -239,16 +266,33 @@ func (e routedExperts) gateUpInput(flat, indices, inputRows, scores *mlx.Array, 
 		e.topK == 8 && e.gateCap == 4 && e.upCap == 25 {
 		inner, xmax := e.GateUp.nvfp4Inner(x, indices, inputRows, grouped)
 		gate, up := splitGateUp(inner)
-		return compiledGateUpEpilogue(gate, up, xmax, e.GateUp.Maxima, e.GateUp.Denominator, indices, scores)[0]
+		plain := func() *mlx.Array {
+			return compiledGateUpEpilogue(gate, up, xmax, e.GateUp.Maxima, e.GateUp.Denominator, indices, scores)[0]
+		}
+		if d == nil {
+			return plain()
+		}
+		return d.mix(compiledGateUpLoRAEpilogue(gate, up, d.gate, d.up, xmax, e.GateUp.Maxima, e.GateUp.Denominator, indices, scores)[0], plain)
 	}
 	if fuseKernels && mlx.MetalIsAvailable() {
 		// The projection's FP32 widening and the SwiGLU in one kernel.
 		gate, up := splitGateUp(e.GateUp.project(x, indices, inputRows, grouped))
-		return compiledSwiGLU(e.gateCap, e.upCap, flat.DType())(gate, up, scores)[0]
+		swiglu := compiledSwiGLU(e.gateCap, e.upCap, flat.DType())
+		plain := func() *mlx.Array { return swiglu(gate, up, scores)[0] }
+		if d == nil {
+			return plain()
+		}
+		g, u := d.addGateUp(gate, up)
+		return d.mix(swiglu(g, u, scores)[0], plain)
 	}
 	paired := e.GateUp.project(x, indices, inputRows, grouped).AsType(mlx.DTypeFloat32)
 	gate, up := splitGateUp(paired)
-	return weightedSwiGLU(gate, up, scores, e.gateCap, e.upCap, flat.DType())
+	plain := func() *mlx.Array { return weightedSwiGLU(gate, up, scores, e.gateCap, e.upCap, flat.DType()) }
+	if d == nil {
+		return plain()
+	}
+	g, u := d.addGateUp(gate, up)
+	return d.mix(weightedSwiGLU(g, u, scores, e.gateCap, e.upCap, flat.DType()), plain)
 }
 
 func splitGateUp(paired *mlx.Array) (gate, up *mlx.Array) {

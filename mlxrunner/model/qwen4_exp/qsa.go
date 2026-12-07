@@ -20,6 +20,10 @@ type fullAttention struct {
 	KNorm *nn.RMSNorm
 
 	Indexer *attentionIndexer
+
+	// LoRA holds the layer's runtime adapter side paths (lora.go), one per
+	// loaded adapter. Exported so mlx.Collect keeps their arrays.
+	LoRA qsaLoRAs
 }
 
 type attentionIndexer struct {
@@ -64,13 +68,14 @@ func (a *fullAttention) Forward(x *mlx.Array, b *batch.Batch, c, side cache.Laye
 	dims := x.Dims()
 	B, L := int32(dims[0]), int32(dims[1])
 
-	qg := mlx.Reshape(a.QProj.Forward(x), B, L, cfg.NumAttentionHeads, cfg.HeadDim*2)
+	qOut, kOut, vOut := a.LoRA.applyInputs(x, a.QProj.Forward(x), a.KProj.Forward(x), a.VProj.Forward(x), b)
+	qg := mlx.Reshape(qOut, B, L, cfg.NumAttentionHeads, cfg.HeadDim*2)
 	q := qg.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(), mlx.Slice(0, int(cfg.HeadDim)))
 	gate := qg.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(), mlx.Slice(int(cfg.HeadDim), mlx.End))
 	gate = mlx.Reshape(gate, B, L, cfg.NumAttentionHeads*cfg.HeadDim)
 
-	k := mlx.Reshape(a.KProj.Forward(x), B, L, cfg.NumKeyValueHeads, cfg.HeadDim)
-	v := mlx.Reshape(a.VProj.Forward(x), B, L, cfg.NumKeyValueHeads, cfg.HeadDim)
+	k := mlx.Reshape(kOut, B, L, cfg.NumKeyValueHeads, cfg.HeadDim)
+	v := mlx.Reshape(vOut, B, L, cfg.NumKeyValueHeads, cfg.HeadDim)
 	q = a.QNorm.Forward(q, cfg.RMSNormEps)
 	k = a.KNorm.Forward(k, cfg.RMSNormEps)
 	q = mlx.Transpose(q, 0, 2, 1, 3)
@@ -100,7 +105,7 @@ func (a *fullAttention) Forward(x *mlx.Array, b *batch.Batch, c, side cache.Laye
 	}
 	out = mlx.Reshape(mlx.Transpose(out, 0, 2, 1, 3), B, L, cfg.NumAttentionHeads*cfg.HeadDim)
 	out = mlx.Mul(out, mlx.Sigmoid(gate))
-	return a.OProj.Forward(out)
+	return a.LoRA.applyOutput(a.OProj.Forward(out), out, b)
 }
 
 // attend uses each request's own sparse-selection budget and history length.

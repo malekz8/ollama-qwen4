@@ -60,6 +60,12 @@ type targetModel struct {
 	Layers        []decoderLayer
 	// adapters are the runtime LoRA adapters (lora.go), empty without any.
 	adapters []loadedAdapter
+	// kldLayout, set only by the offline KLD tool (+lora=NAME), stamps an
+	// adapter on forwards that name none.
+	kldLayout any
+	// expertLoRA is the expert-covering adapter prepared before the weights
+	// load (lora_experts.go), nil without one.
+	expertLoRA *expertLoRAPlan
 }
 
 type decoderLayer struct {
@@ -293,6 +299,9 @@ func (m *targetModel) embedTokens(ids *mlx.Array) *mlx.Array {
 }
 
 func (m *targetModel) Forward(b *batch.Batch, caches []cache.Layer) (hidden, auxHidden *mlx.Array) {
+	if m.kldLayout != nil && len(b.Layout) == 0 {
+		b.Layout = []any{m.kldLayout} // offline evaluation (cmd/inkling-kld +lora=NAME): every row runs the adapter
+	}
 	if m.experts != nil {
 		m.experts.beginForward(b.InputIDs.Dim(1))
 		m.experts.verify.beginForward(m.experts.cfg.DraftRows, b.InputIDs.Dim(0), b.InputIDs.Dim(1))
@@ -458,7 +467,7 @@ func (l decoderLayer) forward(state residualStream, messages *mlx.Array, b *batc
 		// visits' norms and routers.
 		s.cache.pf.ffnInput = ffnInput
 	}
-	ffn := l.FeedForward.forward(modelRMS(ffnInput, l.feedForwardNorm(), cfg.NormEps), pass)
+	ffn := l.FeedForward.forward(modelRMS(ffnInput, l.feedForwardNorm(), cfg.NormEps), pass, b)
 	if add := fusedConvAdd(state.partial.DType()); add != nil && l.FeedForwardOutput.Dynamic == nil {
 		subtotal.partial = l.FeedForwardOutput.forwardAdd(add, ffn, subtotal.partial, b, caches[4])
 	} else {

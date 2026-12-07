@@ -188,3 +188,13 @@ func TestDraftKeepShare(t *testing.T) {
 		t.Fatalf("extra %g, want 0.3", extra)
 	}
 }
+
+func TestParseExpertPolicyAdapter(t *testing.T) {
+	p, err := ParseExpertPolicy("exact+lora=ft")
+	if err != nil || p.adapter != "ft" || p.String() != "exact+lora=ft" {
+		t.Fatalf("%+v %v %q", p, err, p.String())
+	}
+	if _, err := ParseExpertPolicy("exact+lora="); err == nil {
+		t.Fatal("empty adapter accepted")
+	}
+}

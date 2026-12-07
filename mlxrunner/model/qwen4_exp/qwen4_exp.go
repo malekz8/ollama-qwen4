@@ -59,6 +59,9 @@ type Model struct {
 	// experts is the SSD expert cache of the main layers' routed banks, nil
 	// when every expert is resident (OLLAMA_QWEN4_EXPERT_MODE=resident).
 	experts *expertCache
+
+	// adapters are the runtime LoRA adapters (lora.go), empty without any.
+	adapters []loadedAdapter
 }
 
 // NewModel validates the publisher config before constructing runtime state.
@@ -152,6 +155,9 @@ func (m *Model) LoadWeights(tensors map[string]*mlx.Array) error {
 		if err := m.experts.attach(m); err != nil {
 			return fmt.Errorf("attach expert cache: %w", err)
 		}
+	}
+	if err := m.loadLoRAFromEnv(); err != nil {
+		return err
 	}
 	if m.MTP, err = m.loadMTP(linears, tensors); err != nil {
 		return fmt.Errorf("load MTP: %w", err)

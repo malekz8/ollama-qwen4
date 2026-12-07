@@ -15,8 +15,14 @@ import (
 
 // expertParts is the number of byte ranges of one expert: codes, scales and
 // biases (affine) or global scale (NVFP4) of the gate/up bank, then of the
-// down bank.
-const expertParts = 6
+// down bank, then the expert-covering LoRA adapter's narrow and wide slices
+// (lora_experts.go; zero bytes without such an adapter). The LoRA parts are
+// read from the adapter's sidecar with the expert, so an expert's slot always
+// holds its LoRA slice too.
+const expertParts = 8
+
+// expertBaseParts are the parts of the expert's own weights.
+const expertBaseParts = 6
 
 // expertFile is a blob opened once for positional reads. On macOS the file
 // is opened with F_NOCACHE so expert reads leave no second copy in the file
@@ -39,20 +45,35 @@ func openExpertFile(path string) (*expertFile, error) {
 }
 
 // expertTensor is one stored bank tensor, expert axis first, so one expert is
-// one contiguous range of stride bytes.
+// one contiguous range of stride bytes. A zero stride is an absent part.
 type expertTensor struct {
 	file   *expertFile
 	offset int64
 	stride int64
-	dtype  mlx.DType
-	dims   []int // per-expert shape ([] for a per-expert scalar)
+	// step is the file distance between experts when it is not stride (a
+	// part of a larger per-expert record).
+	step  int64
+	dtype mlx.DType
+	dims  []int // per-expert shape ([] for a per-expert scalar)
+}
+
+// at is the file offset of an expert's bytes.
+func (t expertTensor) at(expert int) int64 {
+	step := t.step
+	if step == 0 {
+		step = t.stride
+	}
+	return t.offset + int64(expert)*step
 }
 
 func (t expertTensor) read(expert int, dst []byte) error {
 	if int64(len(dst)) != t.stride {
 		return fmt.Errorf("expert read buffer has %d bytes, want %d", len(dst), t.stride)
 	}
-	_, err := t.file.f.ReadAt(dst, t.offset+int64(expert)*t.stride)
+	if t.stride == 0 {
+		return nil
+	}
+	_, err := t.file.f.ReadAt(dst, t.at(expert))
 	return err
 }
 
@@ -69,11 +90,18 @@ func (b expertBankSource) tensors() [3]expertTensor {
 
 type expertLayerSource struct {
 	gateUp, down expertBankSource
+	// loraNarrow and loraWide are the expert LoRA slices (absent: zero stride).
+	loraNarrow, loraWide expertTensor
 }
 
 func (l expertLayerSource) tensors() [expertParts]expertTensor {
 	g, d := l.gateUp.tensors(), l.down.tensors()
-	return [expertParts]expertTensor{g[0], g[1], g[2], d[0], d[1], d[2]}
+	return [expertParts]expertTensor{g[0], g[1], g[2], d[0], d[1], d[2], l.loraNarrow, l.loraWide}
+}
+
+// loraBytes is the part of bytes that belongs to the expert LoRA slices.
+func (l expertLayerSource) loraBytes() int64 {
+	return l.loraNarrow.stride + l.loraWide.stride
 }
 
 // bytes is one expert's size in both banks.
@@ -441,7 +469,7 @@ func (s *expertStore) readChunk(job expertReadJob) {
 	for _, seg := range c.segments {
 		t := tensors[seg.part]
 		dst := job.dst[seg.part][seg.off : seg.off+seg.n]
-		if _, e := t.file.f.ReadAt(dst, t.offset+int64(job.expert)*t.stride+seg.off); e != nil {
+		if _, e := t.file.f.ReadAt(dst, t.at(job.expert)+seg.off); e != nil {
 			err = fmt.Errorf("read layer %d expert %d from %s: %w", job.layer, job.expert, t.file.path, e)
 			break
 		}

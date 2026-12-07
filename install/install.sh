@@ -8,8 +8,11 @@
 # Stock Ollama.app on 11434 is not touched (still auto-updates). Uninstall: install/uninstall.sh
 # Re-run after rebuilding the fork to update the installed copy. Options (env): PORT=11435 BUDGET_MB=2500
 # (a number or auto[:MIN-MAX]) CTX=32768 KV=tiered WEB=duckduckgo|ollama|off NVFP4=act|weight
-# VISITS=<per-visit taus, e.g. v0-5=0.16+v42-47=0.12> TILE=1|8 (decode projection tile). LORA=name=path
-# (runtime LoRA; requests opt in with options.adapter=name), LORA=off removes it. LENIENT=<delta> (lenient draft
+# VISITS=<per-visit taus, e.g. v0-5=0.16+v42-47=0.12> TILE=1|8 (decode projection tile). LORA=name=path[,name=path]
+# (Inkling runtime LoRAs; requests opt in with options.adapter=name), LORA=off removes them. QWEN4_LORA=name=dir[,...]
+# (Qwen 4 runtime LoRAs, PEFT dirs), QWEN4_LORA=off removes them. A LORA entry may also be a PEFT dir; one that covers
+# the experts rides with the expert slots, its LoRA slices on top of the expert budget (+~5%; to take them out of it
+# instead, set OLLAMA_INKLING_LORA_EXPERT_BUDGET=shared in the plist). LENIENT=<delta> (lenient draft
 # acceptance) MLXCACHE=<MB> (MLX buffer cache cap) PREFETCH_MB=<MB> (prefetch pool) QMV=on. Qwen 4:
 # QWEN4_BUDGET_MB (2750) QWEN4_PREFETCH_N (4) QWEN4_MLX_CACHE_MB (256) QWEN4_TAU=<threshold weight> QWEN4_LENIENT=<delta|off> (Qwen 4's own lenient
 # acceptance, in place of LENIENT) QWEN4_DRAFT_TAU=<tau|off> QWEN4_DRAFT_VOCAB=<draft_vocab.json|off> QWEN4_EVICT=lru|lfu:D
@@ -54,6 +57,7 @@ q4slack="${QWEN4_SLACK-$(installed OLLAMA_QWEN4_SPEC_SLACK)}"; [[ "$q4slack" == 
 if [[ -n "$q4mtp" ]] && [[ ! -f "$q4mtp" || ! -f "$q4mtp.quant.json" ]]; then
   echo "QWEN4_MTP_FILE: missing $q4mtp or its .quant.json" >&2; exit 1
 fi
+q4lora="${QWEN4_LORA-$(installed OLLAMA_QWEN4_LORA)}"; [[ "$q4lora" == off ]] && q4lora=""   # name=PEFT dir, comma-separated
 lora="${LORA-$(installed OLLAMA_INKLING_LORA)}"   # name=path of a runtime LoRA GGUF (pi=~/models/.../pi-lora-F16.gguf), off = none
 [[ "$lora" == off ]] && lora=""
 
@@ -109,6 +113,7 @@ $([[ -n "$q4vocab" ]] && echo "    <key>OLLAMA_QWEN4_DRAFT_VOCAB</key><string>$q
 $([[ -n "$q4evict" ]] && echo "    <key>OLLAMA_QWEN4_EVICT</key><string>$q4evict</string>")
 $([[ -n "$q4mtp" ]] && echo "    <key>OLLAMA_QWEN4_MTP_FILE</key><string>$q4mtp</string>")
 $([[ -n "$q4slack" ]] && echo "    <key>OLLAMA_QWEN4_SPEC_SLACK</key><string>$q4slack</string>")
+$([[ -n "$q4lora" ]] && echo "    <key>OLLAMA_QWEN4_LORA</key><string>$q4lora</string>")
   </dict>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>

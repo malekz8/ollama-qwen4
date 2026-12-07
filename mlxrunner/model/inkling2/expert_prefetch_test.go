@@ -204,6 +204,9 @@ func slotBytesMatch(t *mlxtest.T, m *targetModel) {
 				t.Fatal(err)
 			}
 			for i, bank := range banks {
+				if bank == nil {
+					continue
+				}
 				data := bank.Bytes()
 				stride := tensors[i].stride
 				if !bytes.Equal(data[int64(slot)*stride:int64(slot+1)*stride], parts[i]) {

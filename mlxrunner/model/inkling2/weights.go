@@ -11,7 +11,12 @@ import (
 const textPrefix = "model.llm."
 
 func (m *targetModel) LoadWeights(tensors map[string]*mlx.Array) error {
-	var err error
+	// An expert adapter's slices ride with the experts, so the expert cache
+	// must know of it before it fills its slots.
+	err := m.prepareExpertLoRA()
+	if err != nil {
+		return err
+	}
 	if isOQLayout(tensors) {
 		err = m.loadOQWeights(tensors)
 	} else {

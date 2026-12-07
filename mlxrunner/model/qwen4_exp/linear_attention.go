@@ -25,6 +25,10 @@ type linearAttention struct {
 	DtBias     *mlx.Array
 	ALog       *mlx.Array
 	AExp       *mlx.Array
+
+	// LoRA holds the layer's runtime adapter side paths (lora.go), one per
+	// loaded adapter. Exported so mlx.Collect keeps their arrays.
+	LoRA deltaNetLoRAs
 }
 
 func loadLinearAttention(linears model.LinearFactory, tensors map[string]*mlx.Array, prefix string) (*linearAttention, error) {
@@ -97,6 +101,7 @@ func (a *linearAttention) Forward(x *mlx.Array, b *batch.Batch, c cache.Layer, c
 		qkv, z = a.QKV.Forward(x), a.Z.Forward(x)
 		ba = mlx.Concatenate([]*mlx.Array{a.B.Forward(x), a.A.Forward(x)}, -1)
 	}
+	qkv, z, ba = a.LoRA.applyInputs(x, qkv, z, ba, b)
 	layerProbe.capture(probeDNQKV, qkv)
 	layerProbe.capture(probeDNZ, z)
 	layerProbe.capture(probeDNBA, ba)
@@ -128,7 +133,8 @@ func (a *linearAttention) Forward(x *mlx.Array, b *batch.Batch, c cache.Layer, c
 	// gate used by Qwen3.5.
 	out = linearAttentionOutputGate(out.AsType(outType), z)
 	layerProbe.capture(probeDNGated, out)
-	out = a.Out.Forward(mlx.Reshape(out, B, L, valueDim))
+	gated := mlx.Reshape(out, B, L, valueDim)
+	out = a.LoRA.applyOutput(a.Out.Forward(gated), gated, b)
 	if recurrent != nil {
 		recurrent.Put(b, convState, deltaState)
 	}
