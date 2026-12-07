@@ -670,6 +670,13 @@ func (r *Runner) acceptDrafts(rounds []draftRound) []draftOutcome {
 func (r *Runner) sampleAcceptedMask(slotID int, targetDist, draftDist sampler.Distribution, draftTokens *mlx.Array) *mlx.Array {
 	p := targetDist.Prob(draftTokens)
 	q := draftDist.Prob(draftTokens)
+	// A model may relax the rule to min(1, (1+eps) p/q) (Qwen 4's
+	// OLLAMA_QWEN4_SPEC_SLACK); the residual max(0, p - q) stays exact for it.
+	if m, ok := r.Model.(interface{ SpecSlack() float64 }); ok {
+		if eps := m.SpecSlack(); eps > 0 {
+			p = p.Multiply(mlx.FromValue(float32(1 + eps)))
+		}
+	}
 	acceptP := mlx.Minimum(p.Divide(q), mlx.FromValue(float32(1)))
 	return r.Sampler.Bernoulli(slotID, acceptP).AsType(mlx.DTypeInt32)
 }

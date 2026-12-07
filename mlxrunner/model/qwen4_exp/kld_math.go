@@ -92,6 +92,17 @@ func refKLD(rec *refRecord, lq []float32) float64 {
 // the same tokens) into out and returns the acceptance probability
 // sum_d q(d) a(d).
 func inducedDist(p, q []float32, delta float64, out []float64) (accept float64) {
+	return inducedDistSlack(p, q, delta, 0, out)
+}
+
+// Slack acceptance (OLLAMA_QWEN4_SPEC_SLACK=eps): a(x) = min(1, (1+eps) p(x)/q(x)),
+// i.e. the standard rule with each token's accepted mass capped at (1+eps) p(x)
+// instead of p(x). The residual max(0, p - q a) equals max(0, p - q), so the
+// runner's rejection step is unchanged. Extra accepted mass m(x) <= eps p(x)
+// costs KL ~ m^2 / (2 p): spreading it in proportion to p is the cheapest way
+// (to second order) to buy acceptance, unlike lenient's all-or-nothing a = 1.
+// Under greedy decoding p is a point mass and slack changes nothing.
+func inducedDistSlack(p, q []float32, delta, slack float64, out []float64) (accept float64) {
 	var maxP float64
 	for _, v := range p {
 		maxP = max(maxP, float64(v))
@@ -106,7 +117,7 @@ func inducedDist(p, q []float32, delta float64, out []float64) (accept float64) 
 		case lenient && px >= threshold:
 			a = 1
 		case qx > 0:
-			a = min(1, px/qx)
+			a = min(1, (1+slack)*px/qx)
 		}
 		out[x] = qx * a
 		accept += qx * a
@@ -147,6 +158,19 @@ type lenientScore struct {
 // policy's target p and draft q at temperature t (full distributions; q nil
 // when the position has no draft, then p' = p). buf is scratch of p's size.
 func scoreLenient(rec *refRecord, t float64, p, q []float32, deltas []float64, buf []float64) lenientScore {
+	variants := make([]lenientVariant, len(deltas))
+	for i, d := range deltas {
+		variants[i] = lenientVariant{Delta: d}
+	}
+	return scoreLenientVariants(rec, t, p, q, variants, buf)
+}
+
+// lenientVariant is one acceptance rule: lenient delta (0: off) and slack eps
+// (0: off).
+type lenientVariant struct{ Delta, Slack float64 }
+
+func scoreLenientVariants(rec *refRecord, t float64, p, q []float32, variants []lenientVariant, buf []float64) lenientScore {
+	deltas := variants
 	lp := make([]float64, len(rec.ids))
 	for j, l := range rec.lps {
 		lp[j] = float64(l)/t - float64(rec.lseT)
@@ -156,12 +180,12 @@ func scoreLenient(rec *refRecord, t float64, p, q []float32, deltas []float64, b
 		onS[j] = float64(p[id])
 	}
 	s := lenientScore{klT: bucketKL(lp, onS), kl: make([]float64, len(deltas)), accept: make([]float64, len(deltas))}
-	for i, delta := range deltas {
+	for i, v := range deltas {
 		if q == nil {
 			s.kl[i] = s.klT
 			continue
 		}
-		s.accept[i] = inducedDist(p, q, delta, buf)
+		s.accept[i] = inducedDistSlack(p, q, v.Delta, v.Slack, buf)
 		for j, id := range rec.ids {
 			onS[j] = buf[id]
 		}

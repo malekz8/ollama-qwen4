@@ -56,6 +56,8 @@ import (
 
 type options struct {
 	model, text, out, ref, policies, lenient     string
+	slack                                        string
+	slackVals                                    []float64
 	dumpTokens, dumpLogprobs                     string
 	ctx, prefill, prefillChunk, topK, maxTokens  int
 	dumpFull, refBlock                           int
@@ -75,6 +77,7 @@ func main() {
 	flag.Float64Var(&o.budgetMB, "budget-mb", 2000, "resident expert budget in MB (sets OLLAMA_QWEN4_EXPERT_BUDGET_MB)")
 	flag.StringVar(&o.policies, "policies", "", "comma-separated policies after the exact reference, each OLLAMA_QWEN4_* settings joined by '+', e.g. thr:0.08,thr:0.12+prefetch:off,thr:0.08+block:2")
 	flag.StringVar(&o.lenient, "lenient", "", "comma-separated lenient deltas (0 = standard acceptance), e.g. 0,0.05,0.1,0.2: runs the MTP head and reports the induced KLD")
+	flag.StringVar(&o.slack, "slack", "", "comma-separated slack values eps > 0 (OLLAMA_QWEN4_SPEC_SLACK: accept with min(1, (1+eps) p/q)), scored like -lenient with lenient off")
 	flag.Float64Var(&o.temp, "temp", 1.0, "sampling temperature of the lenient KLD (top_k / top_p off)")
 	flag.Float64Var(&o.bf16KLD, "bf16-kld", 0.04, "KLD of the exact 4-bit model vs bf16, for the additive total_vs_bf16 estimate")
 	flag.StringVar(&o.out, "out", "runs/qwen4/kld", "output directory (results.jsonl, reference file)")
@@ -139,6 +142,19 @@ func run(o options) error {
 	deltas, err := parseDeltas(o.lenient)
 	if err != nil {
 		return err
+	}
+	for _, f := range strings.Split(o.slack, ",") {
+		if f = strings.TrimSpace(f); f == "" {
+			continue
+		}
+		e, err := strconv.ParseFloat(f, 64)
+		if err != nil || math.IsNaN(e) || e <= 0 {
+			return fmt.Errorf("-slack %q: want numbers > 0", o.slack)
+		}
+		o.slackVals = append(o.slackVals, e)
+	}
+	if len(o.slackVals) > 0 && len(deltas) == 0 {
+		deltas = []float64{0} // the lossless baseline row
 	}
 	if o.text == "" {
 		return fmt.Errorf("give -text")
@@ -208,7 +224,7 @@ func evaluate(o options, policies []qwen4_exp.Policy, deltas []float64) error {
 	}
 	opts := qwen4_exp.TeacherForcedOptions{
 		Docs: docs, Context: o.ctx, Prefill: o.prefill, PrefillChunk: o.prefillChunk, TopK: o.topK, RefPath: o.ref,
-		Policies: policies, Lenient: deltas, Temperature: o.temp, Progress: os.Stderr,
+		Policies: policies, Lenient: deltas, Slack: o.slackVals, Temperature: o.temp, Progress: os.Stderr,
 		Dump: o.dumpLogprobs, DumpFull: o.dumpFull, RefBlock: o.refBlock,
 	}
 	if o.dumpLogprobs != "" {
@@ -231,8 +247,8 @@ func evaluate(o options, policies []qwen4_exp.Policy, deltas []float64) error {
 	for _, p := range policies {
 		blocks = max(blocks, p.Block)
 	}
-	fmt.Fprintf(os.Stderr, "input: %d documents, %d tokens, context %d, prefill %d, %d scored positions, %d policies after the reference, lenient %v at T=%g\n",
-		len(docs), total, o.ctx, o.prefill, opts.Positions(), len(policies), deltas, o.temp)
+	fmt.Fprintf(os.Stderr, "input: %d documents, %d tokens, context %d, prefill %d, %d scored positions, %d policies after the reference, lenient %v slack %v at T=%g\n",
+		len(docs), total, o.ctx, o.prefill, opts.Positions(), len(policies), deltas, o.slackVals, o.temp)
 
 	g, err := ramGate(o, tf, min(o.ctx, maxLen(docs)), blocks)
 	if err != nil {

@@ -242,6 +242,9 @@ type TeacherForcedOptions struct {
 	// Lenient deltas (0 = lenient off) run the MTP head teacher-forced and
 	// report KL(exact || induced output distribution) at Temperature.
 	Lenient     []float64
+	// Slack values (OLLAMA_QWEN4_SPEC_SLACK, kld_math.go) are scored like
+	// lenient deltas, after them, with lenient off.
+	Slack       []float64
 	Temperature float64
 	// Progress, if set, receives a line per finished window.
 	Progress io.Writer
@@ -265,12 +268,26 @@ func (o TeacherForcedOptions) chunk() int {
 	return o.PrefillChunk
 }
 
-func (o TeacherForcedOptions) drafting() bool { return len(o.Lenient) > 0 }
+func (o TeacherForcedOptions) drafting() bool { return len(o.Lenient)+len(o.Slack) > 0 }
+
+// variants lists the acceptance rules scored: each lenient delta, then each
+// slack.
+func (o TeacherForcedOptions) variants() []lenientVariant {
+	v := make([]lenientVariant, 0, len(o.Lenient)+len(o.Slack))
+	for _, d := range o.Lenient {
+		v = append(v, lenientVariant{Delta: d})
+	}
+	for _, e := range o.Slack {
+		v = append(v, lenientVariant{Slack: e})
+	}
+	return v
+}
 
 // LenientResult is one delta's lenient KLD: the mean and p99 of
 // KL(exact_T || p'), and the expected depth-1 acceptance rate.
 type LenientResult struct {
 	Delta   float64 `json:"delta"`
+	Slack   float64 `json:"slack,omitempty"`
 	KLDMean float64 `json:"kld_mean"`
 	KLDP99  float64 `json:"kld_p99"`
 	Accept  float64 `json:"accept"`
@@ -456,6 +473,11 @@ func (t *TeacherForced) Run(o TeacherForcedOptions, emit func(PolicyResult) erro
 		for _, d := range o.Lenient {
 			if math.IsNaN(d) || d < 0 || d > 1 {
 				return fmt.Errorf("lenient delta %v: want 0 (off) or a number in (0, 1]", d)
+			}
+		}
+		for _, e := range o.Slack {
+			if math.IsNaN(e) || e <= 0 {
+				return fmt.Errorf("slack %v: want a number > 0", e)
 			}
 		}
 	}
@@ -782,6 +804,7 @@ func (t *TeacherForced) newResult(p Policy, h refHeader, elapsed time.Duration, 
 // lenientAcc accumulates a run's lenient scores.
 type lenientAcc struct {
 	o        TeacherForcedOptions
+	vs       []lenientVariant
 	buf      []float64
 	klT      float64
 	kls      [][]float64
@@ -795,7 +818,8 @@ func newLenientAcc(o TeacherForcedOptions, vocab int) *lenientAcc {
 	if !o.drafting() {
 		return nil
 	}
-	return &lenientAcc{o: o, buf: make([]float64, vocab), kls: make([][]float64, len(o.Lenient)), accept: make([]float64, len(o.Lenient))}
+	n := len(o.variants())
+	return &lenientAcc{o: o, vs: o.variants(), buf: make([]float64, vocab), kls: make([][]float64, n), accept: make([]float64, n)}
 }
 
 // add scores one position: lp is the policy's log-probabilities at
@@ -817,13 +841,13 @@ func (a *lenientAcc) add(rec *refRecord, lp, draft *mlx.Array) {
 		q = outs[1].Floats()
 		a.drafts++
 	}
-	s := scoreLenient(rec, a.o.Temperature, p, q, a.o.Lenient, a.buf)
+	s := scoreLenientVariants(rec, a.o.Temperature, p, q, a.vs, a.buf)
 	a.n++
 	a.klT += s.klT
-	for i := range a.o.Lenient {
+	for i, v := range a.vs {
 		a.kls[i] = append(a.kls[i], s.kl[i])
 		a.accept[i] += s.accept[i]
-		if a.o.Lenient[i] == 0 {
+		if v.Delta == 0 && v.Slack == 0 {
 			a.lossless = max(a.lossless, math.Abs(s.kl[i]-s.klT))
 		}
 	}
@@ -837,13 +861,13 @@ func (a *lenientAcc) fill(r *PolicyResult) {
 	r.KLDTMean = a.klT / float64(a.n)
 	r.DraftPositions = a.drafts
 	r.LosslessErr = a.lossless
-	for i, d := range a.o.Lenient {
+	for i, v := range a.vs {
 		mean, _, _, p99, _ := quantiles(a.kls[i])
 		acc := 0.0
 		if a.drafts > 0 {
 			acc = a.accept[i] / float64(a.drafts)
 		}
-		r.Lenient = append(r.Lenient, LenientResult{Delta: d, KLDMean: mean, KLDP99: p99, Accept: acc})
+		r.Lenient = append(r.Lenient, LenientResult{Delta: v.Delta, Slack: v.Slack, KLDMean: mean, KLDP99: p99, Accept: acc})
 	}
 }
 

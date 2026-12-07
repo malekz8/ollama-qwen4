@@ -14,7 +14,9 @@
 # QWEN4_BUDGET_MB (2750) QWEN4_PREFETCH_N (4) QWEN4_MLX_CACHE_MB (256) QWEN4_TAU=<threshold weight> QWEN4_LENIENT=<delta|off> (Qwen 4's own lenient
 # acceptance, in place of LENIENT) QWEN4_DRAFT_TAU=<tau|off> QWEN4_DRAFT_VOCAB=<draft_vocab.json|off> QWEN4_EVICT=lru|lfu:D
 # (empty = the package default; the 2026-12-05 < 0.05-KLD setting is LENIENT 0.5, DRAFT_TAU 0.1, DRAFT_VOCAB on,
-# PREFETCH_N 8, EVICT lfu:0.95). A re-run keeps the
+# PREFETCH_N 8, EVICT lfu:0.95). QWEN4_MTP_FILE=<mtp.safetensors|off> (replacement MTP head, e.g. the Dec 7 update
+# converted by runs/qwen4/mtp1207/gguf_mtp_to_mlx.py) QWEN4_SLACK=<eps|off> (slack acceptance min(1,(1+eps)p/q));
+# the 2026-12-07 setting: Q5_K MTP file, QWEN4_LENIENT off, QWEN4_SLACK 0.3, QWEN4_BUDGET_MB 2864. A re-run keeps the
 # installed service's values for the options you do not pass.
 set -euo pipefail
 repo="${0:A:h:h}"
@@ -47,6 +49,11 @@ q4tau="${QWEN4_TAU-$(installed OLLAMA_QWEN4_EXPERT_TAU)}"
 q4dtau="${QWEN4_DRAFT_TAU-$(installed OLLAMA_QWEN4_DRAFT_TAU)}"
 q4vocab="${QWEN4_DRAFT_VOCAB-$(installed OLLAMA_QWEN4_DRAFT_VOCAB)}"; [[ "$q4vocab" == off ]] && q4vocab=""
 q4evict="${QWEN4_EVICT-$(installed OLLAMA_QWEN4_EVICT)}"
+q4mtp="${QWEN4_MTP_FILE-$(installed OLLAMA_QWEN4_MTP_FILE)}"; [[ "$q4mtp" == off ]] && q4mtp=""
+q4slack="${QWEN4_SLACK-$(installed OLLAMA_QWEN4_SPEC_SLACK)}"; [[ "$q4slack" == off ]] && q4slack=""
+if [[ -n "$q4mtp" ]] && [[ ! -f "$q4mtp" || ! -f "$q4mtp.quant.json" ]]; then
+  echo "QWEN4_MTP_FILE: missing $q4mtp or its .quant.json" >&2; exit 1
+fi
 lora="${LORA-$(installed OLLAMA_INKLING_LORA)}"   # name=path of a runtime LoRA GGUF (pi=~/models/.../pi-lora-F16.gguf), off = none
 [[ "$lora" == off ]] && lora=""
 
@@ -100,6 +107,8 @@ $([[ -n "$q4tau" ]] && echo "    <key>OLLAMA_QWEN4_EXPERT_TAU</key><string>$q4ta
 $([[ -n "$q4dtau" ]] && echo "    <key>OLLAMA_QWEN4_DRAFT_TAU</key><string>$q4dtau</string>")
 $([[ -n "$q4vocab" ]] && echo "    <key>OLLAMA_QWEN4_DRAFT_VOCAB</key><string>$q4vocab</string>")
 $([[ -n "$q4evict" ]] && echo "    <key>OLLAMA_QWEN4_EVICT</key><string>$q4evict</string>")
+$([[ -n "$q4mtp" ]] && echo "    <key>OLLAMA_QWEN4_MTP_FILE</key><string>$q4mtp</string>")
+$([[ -n "$q4slack" ]] && echo "    <key>OLLAMA_QWEN4_SPEC_SLACK</key><string>$q4slack</string>")
   </dict>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>

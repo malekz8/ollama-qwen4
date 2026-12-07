@@ -19,7 +19,13 @@ type MTPHead struct {
 
 func (m *Model) loadMTP(linears model.LinearFactory, tensors map[string]*mlx.Array) (*MTPHead, error) {
 	head := &MTPHead{}
-	var err error
+	replaced, err := m.mtpTensorsFromEnv(tensors)
+	if err != nil {
+		return nil, err
+	}
+	if replaced {
+		linears = model.NewLinearFactory(tensors, m.quantGroup, m.quantBits, m.quantMode, m.tensorQuant)
+	}
 	if head.EmbeddingNorm, err = loadNorm(tensors, "mtp.pre_fc_norm_embedding", m.RMSNormEps); err != nil {
 		return nil, err
 	}
