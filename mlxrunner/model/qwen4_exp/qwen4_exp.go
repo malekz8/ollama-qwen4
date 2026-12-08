@@ -294,7 +294,10 @@ func (m *Model) Forward(b *batch.Batch, caches []cache.Layer) (*mlx.Array, *mlx.
 // forward's final evaluation (see Forward). On by default.
 const envEagerCache = "OLLAMA_QWEN4_EAGER_CACHE"
 
-var eagerCache = !strings.EqualFold(strings.TrimSpace(os.Getenv(envEagerCache)), "off")
+var eagerCache = parseEagerCache(os.Getenv(envEagerCache))
+
+// parseEagerCache reads OLLAMA_QWEN4_EAGER_CACHE: only "off" turns it off.
+func parseEagerCache(v string) bool { return !strings.EqualFold(strings.TrimSpace(v), "off") }
 
 // forwardWall sums Forward's wall time (the graph building plus every sync
 // inside it, not the GPU work after its last sync); logged per request.

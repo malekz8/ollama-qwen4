@@ -37,10 +37,7 @@ func startCPUProfile() {
 			f.Close()
 			return
 		}
-		seconds := 90
-		if v, err := strconv.Atoi(strings.TrimSpace(os.Getenv(envCPUProfileSeconds))); err == nil && v > 0 {
-			seconds = v
-		}
+		seconds := cpuProfileSeconds(os.Getenv(envCPUProfileSeconds))
 		slog.Info("Qwen CPU profile started", "path", path, "seconds", seconds)
 		time.AfterFunc(time.Duration(seconds)*time.Second, func() {
 			pprof.StopCPUProfile()
@@ -48,4 +45,15 @@ func startCPUProfile() {
 			slog.Info("Qwen CPU profile written", "path", path)
 		})
 	})
+}
+
+// defaultCPUProfileSeconds is the profile length when
+// OLLAMA_QWEN4_CPUPROFILE_SECONDS is unset or not a positive integer.
+const defaultCPUProfileSeconds = 90
+
+func cpuProfileSeconds(v string) int {
+	if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && n > 0 {
+		return n
+	}
+	return defaultCPUProfileSeconds
 }

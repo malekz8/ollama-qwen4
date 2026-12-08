@@ -43,13 +43,23 @@ const (
 var expertEventsIdle = 10 * time.Second
 
 func expertEventsEnabled() bool {
-	switch strings.ToLower(strings.TrimSpace(os.Getenv(envExpertEvents))) {
-	case "0", "false", "off", "no":
-		return false
-	case "always":
+	on, always := parseExpertEvents(os.Getenv(envExpertEvents))
+	if always {
 		expertEventsIdle = 0
 	}
-	return true
+	return on
+}
+
+// parseExpertEvents reads OLLAMA_QWEN4_EXPERT_EVENTS: off (0, false, off,
+// no), always (records without readers), anything else on.
+func parseExpertEvents(v string) (on, always bool) {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "0", "false", "off", "no":
+		return false, false
+	case "always":
+		return true, true
+	}
+	return true, false
 }
 
 // expertMask is a set of expert ids below eventMaxExperts.

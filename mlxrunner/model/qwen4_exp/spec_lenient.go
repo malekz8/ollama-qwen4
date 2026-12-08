@@ -1,6 +1,7 @@
 package qwen4_exp
 
 import (
+	"fmt"
 	"log/slog"
 	"math"
 	"os"
@@ -16,20 +17,29 @@ import (
 const envQwen4SpecLenient = "OLLAMA_QWEN4_SPEC_LENIENT"
 
 var qwen4SpecLenient, qwen4SpecLenientSet = func() (float64, bool) {
-	v := strings.TrimSpace(os.Getenv(envQwen4SpecLenient))
+	d, set, err := parseQwen4SpecLenient(os.Getenv(envQwen4SpecLenient))
+	if err != nil {
+		slog.Warn("Qwen lenient acceptance: want off or a number in (0, 1]; using the runner-wide setting", "env", envQwen4SpecLenient, "value", strings.TrimSpace(os.Getenv(envQwen4SpecLenient)))
+	}
+	return d, set
+}()
+
+// parseQwen4SpecLenient reads OLLAMA_QWEN4_SPEC_LENIENT: set is false when
+// the runner-wide setting applies (unset, or an invalid value: err).
+func parseQwen4SpecLenient(v string) (delta float64, set bool, err error) {
+	v = strings.TrimSpace(v)
 	if v == "" {
-		return 0, false
+		return 0, false, nil
 	}
 	if strings.EqualFold(v, "off") || v == "0" {
-		return 0, true
+		return 0, true, nil
 	}
-	d, err := strconv.ParseFloat(v, 64)
-	if err != nil || math.IsNaN(d) || d <= 0 || d > 1 {
-		slog.Warn("Qwen lenient acceptance: want off or a number in (0, 1]; using the runner-wide setting", "env", envQwen4SpecLenient, "value", v)
-		return 0, false
+	d, perr := strconv.ParseFloat(v, 64)
+	if perr != nil || math.IsNaN(d) || d <= 0 || d > 1 {
+		return 0, false, fmt.Errorf("%s=%q: want off or a number in (0, 1]", envQwen4SpecLenient, v)
 	}
-	return d, true
-}()
+	return d, true, nil
+}
 
 // SpecLenient reports Qwen 4's own lenient delta, if set.
 func (m *Model) SpecLenient() (float64, bool) { return qwen4SpecLenient, qwen4SpecLenientSet }
@@ -44,17 +54,26 @@ func (m *Model) SpecLenient() (float64, bool) { return qwen4SpecLenient, qwen4Sp
 const envQwen4SpecSlack = "OLLAMA_QWEN4_SPEC_SLACK"
 
 var qwen4SpecSlack = func() float64 {
-	v := strings.TrimSpace(os.Getenv(envQwen4SpecSlack))
-	if v == "" || strings.EqualFold(v, "off") {
-		return 0
-	}
-	e, err := strconv.ParseFloat(v, 64)
-	if err != nil || math.IsNaN(e) || math.IsInf(e, 0) || e < 0 {
-		slog.Warn("Qwen slack acceptance: want off or a number >= 0; off", "env", envQwen4SpecSlack, "value", v)
-		return 0
+	e, err := parseQwen4SpecSlack(os.Getenv(envQwen4SpecSlack))
+	if err != nil {
+		slog.Warn("Qwen slack acceptance: want off or a number >= 0; off", "env", envQwen4SpecSlack, "value", strings.TrimSpace(os.Getenv(envQwen4SpecSlack)))
 	}
 	return e
 }()
+
+// parseQwen4SpecSlack reads OLLAMA_QWEN4_SPEC_SLACK (0: off; an invalid
+// value is off, with err).
+func parseQwen4SpecSlack(v string) (float64, error) {
+	v = strings.TrimSpace(v)
+	if v == "" || strings.EqualFold(v, "off") {
+		return 0, nil
+	}
+	e, err := strconv.ParseFloat(v, 64)
+	if err != nil || math.IsNaN(e) || math.IsInf(e, 0) || e < 0 {
+		return 0, fmt.Errorf("%s=%q: want off or a number >= 0", envQwen4SpecSlack, v)
+	}
+	return e, nil
+}
 
 // SpecSlack reports Qwen 4's acceptance slack (0: standard acceptance).
 func (m *Model) SpecSlack() float64 { return qwen4SpecSlack }

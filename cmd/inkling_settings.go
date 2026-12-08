@@ -154,6 +154,8 @@ func (v settingsView) print(w io.Writer) {
 	for _, g := range groups {
 		if g == "service" {
 			fmt.Fprintf(w, "Service  (%s)\n", v.host)
+		} else if rest, ok := strings.CutPrefix(g, "qwen4 "); ok {
+			fmt.Fprintf(w, "Qwen4 %s  (OLLAMA_QWEN4_*)\n", rest)
 		} else {
 			fmt.Fprintf(w, "Inkling %s  (OLLAMA_INKLING_*)\n", g)
 		}
@@ -161,7 +163,7 @@ func (v settingsView) print(w io.Writer) {
 			if s.Group != g {
 				continue
 			}
-			name := strings.TrimPrefix(s.Name, "OLLAMA_INKLING_")
+			name := strings.TrimPrefix(strings.TrimPrefix(s.Name, "OLLAMA_INKLING_"), "OLLAMA_QWEN4_")
 			if g == "service" {
 				name = strings.TrimPrefix(s.Name, "OLLAMA_")
 			}

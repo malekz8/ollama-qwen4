@@ -54,11 +54,7 @@ var layerProbe = func() *layerProbeState {
 	if path == "" {
 		return nil
 	}
-	rows := 32
-	if v, err := strconv.Atoi(strings.TrimSpace(os.Getenv(envLayerProbeRows))); err == nil && v > 0 {
-		rows = v
-	}
-	p, err := openLayerProbe(path, rows)
+	p, err := openLayerProbe(path, layerProbeRows(os.Getenv(envLayerProbeRows)))
 	if err != nil {
 		slog.Warn("Qwen layer probe", "path", path, "error", err)
 	}
@@ -134,4 +130,15 @@ func (p *layerProbeState) capture(stage uint8, a *mlx.Array) {
 		}{int16(p.layer), stage, 0, uint32(p.base + r), uint32(n)})
 		binary.Write(p.w, binary.LittleEndian, vals[r*n:(r+1)*n])
 	}
+}
+
+// defaultLayerProbeRows is the probe's token rows when
+// OLLAMA_QWEN4_LAYER_PROBE_ROWS is unset or not a positive integer.
+const defaultLayerProbeRows = 32
+
+func layerProbeRows(v string) int {
+	if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && n > 0 {
+		return n
+	}
+	return defaultLayerProbeRows
 }

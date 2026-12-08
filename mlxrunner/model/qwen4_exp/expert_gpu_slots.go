@@ -30,7 +30,10 @@ import (
 // off by default.
 const envGPUSlots = "OLLAMA_QWEN4_GPU_SLOTS"
 
-var gpuSlots = strings.EqualFold(strings.TrimSpace(os.Getenv(envGPUSlots)), "on")
+var gpuSlots = parseGPUSlots(os.Getenv(envGPUSlots))
+
+// parseGPUSlots reads OLLAMA_QWEN4_GPU_SLOTS: only "on" turns it on.
+func parseGPUSlots(v string) bool { return strings.EqualFold(strings.TrimSpace(v), "on") }
 
 // earlyRoutes queues every route of a visit on the slots the table holds now
 // and returns the outputs [rows, topK, H] and which experts were resident.

@@ -13,7 +13,12 @@ import (
 // previous line) at each layer of every forward longer than a decode step
 // (prefill chunks), to find what drives memory up during long prompts. It
 // reads counters only; it evaluates nothing.
-var memlog = strings.TrimSpace(os.Getenv("OLLAMA_QWEN4_MEMLOG")) == "1"
+const envMemlog = "OLLAMA_QWEN4_MEMLOG"
+
+var memlog = parseMemlog(os.Getenv(envMemlog))
+
+// parseMemlog reads OLLAMA_QWEN4_MEMLOG: only "1" turns it on.
+func parseMemlog(v string) bool { return strings.TrimSpace(v) == "1" }
 
 type memlogForward struct {
 	on    bool

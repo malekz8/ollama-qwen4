@@ -257,10 +257,12 @@ func adapterSalt(name string) uint32 {
 	return h.Sum32() | 1<<31
 }
 
+const envLoRA = "OLLAMA_QWEN4_LORA"
+
 // loadLoRAFromEnv reads OLLAMA_QWEN4_LORA: "name=dir[,name=dir...]"; each
 // dir is a PEFT adapter directory (or its adapter_model.safetensors).
 func (m *Model) loadLoRAFromEnv() error {
-	spec := strings.TrimSpace(os.Getenv("OLLAMA_QWEN4_LORA"))
+	spec := strings.TrimSpace(os.Getenv(envLoRA))
 	if spec == "" || spec == "off" {
 		return nil
 	}

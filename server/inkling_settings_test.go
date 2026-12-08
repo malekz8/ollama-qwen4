@@ -18,6 +18,8 @@ func TestInklingSettingsHandler(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	t.Setenv("OLLAMA_MODELS", t.TempDir())
 	t.Setenv("OLLAMA_INKLING_EXPERT_BUDGET_MB", "2750")
+	t.Setenv("OLLAMA_QWEN4_EXPERT_BUDGET_MB", "2540")
+	t.Setenv("OLLAMA_QWEN4_PREFETCH_N", "4")
 	s := &Server{}
 	r := gin.New()
 	r.GET("/api/inkling/settings", s.InklingSettingsHandler)
@@ -40,6 +42,12 @@ func TestInklingSettingsHandler(t *testing.T) {
 	}
 	if st := found["OLLAMA_INKLING_EXPERT_BUDGET_MB"]; st.Value != "2750 MB" || st.Source != "env" {
 		t.Errorf("budget: %+v", st)
+	}
+	if st := found["OLLAMA_QWEN4_EXPERT_BUDGET_MB"]; st.Value != "2540 MB" || st.Source != "env" || st.Group != "qwen4 experts" {
+		t.Errorf("qwen4 budget: %+v", st)
+	}
+	if st := found["OLLAMA_QWEN4_PREFETCH_N"]; st.Value != "4" || st.Default != "8" || st.Group != "qwen4 prefetch" {
+		t.Errorf("qwen4 prefetch n: %+v", st)
 	}
 	if st := found["OLLAMA_CONTEXT_LENGTH"]; st.Group != "service" {
 		t.Errorf("service settings missing: %+v", st)

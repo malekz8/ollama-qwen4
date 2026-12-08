@@ -23,6 +23,7 @@ func testView() settingsView {
 			{Group: "experts", Name: "OLLAMA_INKLING_EXPERT_BUDGET_MB", Value: "2750 MB", Default: "off", Source: "env", Help: "RAM for resident expert slots"},
 			{Group: "experts", Name: "OLLAMA_INKLING_THRESHOLD", Value: "0.08", Default: "0.08", Source: "default", Help: "routing weight cutoff"},
 			{Group: "kv cache", Name: "OLLAMA_INKLING_KV_FLOOR", Value: "x", Default: "4", Source: "env", Help: "bits", Error: "bad floor"},
+			{Group: "qwen4 experts", Name: "OLLAMA_QWEN4_EXPERT_TAU", Value: "0.12", Default: "0.08", Source: "env", Help: "qwen routing weight cutoff"},
 			{Group: "thinking", Name: "OLLAMA_INKLING_THINK_MARKERS", Value: "paper+line", Default: "paper+line", Source: "default", Help: "words", Unused: "think bias is off"},
 		}},
 	}
@@ -40,6 +41,7 @@ func TestSettingsPrint(t *testing.T) {
 		"Inkling experts  (OLLAMA_INKLING_*)", "EXPERT_BUDGET_MB       2750 MB [env]", "default off",
 		"THRESHOLD              0.08 ", "! bad floor (the model will not load)",
 		"(unused: think bias is off)", "launchctl kickstart",
+		"Qwen4 experts  (OLLAMA_QWEN4_*)", "  EXPERT_TAU             0.12 [env]",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("missing %q in:\n%s", want, out)
@@ -58,6 +60,15 @@ func TestSettingsPrintGroupAndStock(t *testing.T) {
 	out := b.String()
 	if !strings.Contains(out, "KV_FLOOR") || strings.Contains(out, "Session") || strings.Contains(out, "EXPERT_BUDGET_MB") {
 		t.Errorf("/settings kv:\n%s", out)
+	}
+
+	v = testView()
+	v.groupArg = "qwen4"
+	b.Reset()
+	v.print(&b)
+	out = b.String()
+	if !strings.Contains(out, "EXPERT_TAU") || strings.Contains(out, "Inkling experts") || strings.Contains(out, "Session") {
+		t.Errorf("/settings qwen4:\n%s", out)
 	}
 
 	v = testView()
