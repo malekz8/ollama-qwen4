@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/ollama/ollama/mlx"
@@ -470,6 +471,40 @@ func TestPiAgentAdapterFiles(t *testing.T) {
 		if sum == 0 || math.IsNaN(sum) {
 			t.Fatalf("%s: sum |B| = %v", variant, sum)
 		}
+	}
+}
+
+// harness-hub/Qwen4-35B-A3B-pi-adapted: r32/α64 on the QSA layers' q/k/v/o only, F32.
+func TestHarnessHubPiAdapterFile(t *testing.T) {
+	home, _ := os.UserHomeDir()
+	dir := filepath.Join(home, "models/Qwen4-35B-A3B-pi-adapted-lora")
+	if _, err := os.Stat(filepath.Join(dir, "adapter_model.safetensors")); err != nil {
+		t.Skip("harness-hub Pi adapter not downloaded")
+	}
+	ad, err := readPEFTAdapter(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ad.scale != 2 || len(ad.modules) != 40 {
+		t.Fatalf("scale %v, %d modules; want 2, 40", ad.scale, len(ad.modules))
+	}
+	widths := map[string][2]int{"q_proj": {2048, 8192}, "k_proj": {2048, 512}, "v_proj": {2048, 512}, "o_proj": {4096, 2048}}
+	var sum float64
+	for k, mod := range ad.modules {
+		var layer int
+		fmt.Sscanf(k, "%d", &layer)
+		rest := k[len(fmt.Sprint(layer))+1:]
+		kind, proj, _ := strings.Cut(rest, ".")
+		w, ok := widths[proj]
+		if kind != "self_attn" || layer%4 != 3 || !ok || mod.A.rows != 32 || mod.A.cols != w[0] || mod.B.rows != w[1] {
+			t.Fatalf("%s: A[%d,%d] B[%d,%d]", k, mod.A.rows, mod.A.cols, mod.B.rows, mod.B.cols)
+		}
+		for _, v := range mod.B.values {
+			sum += math.Abs(float64(v))
+		}
+	}
+	if sum == 0 || math.IsNaN(sum) {
+		t.Fatalf("sum |B| = %v", sum)
 	}
 }
 
