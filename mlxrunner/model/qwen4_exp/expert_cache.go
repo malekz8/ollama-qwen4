@@ -178,7 +178,6 @@ type expertCache struct {
 	// whileReading (set by a visit) runs once, right after the visit's first
 	// on-demand reads are submitted, or after the visit when it reads nothing.
 	whileReading func()
-	trace        *routeTrace   // OLLAMA_QWEN4_ROUTE_TRACE (route_trace.go)
 	events       *expertEvents // live feed for the studio (expert_events.go)
 	verify       verifyState   // speculative verify bookkeeping (expert_draft_rows.go)
 
@@ -320,7 +319,6 @@ func (c *expertCache) attach(m *Model) error {
 		"prefetch", c.cfg.Prefetch.String(), "draft_rows", c.cfg.DraftRows.String(),
 		"slot_plan", c.cfg.SlotPlan.String(), "evict", c.cfg.Evict.String(), "rebalance", c.cfg.Rebalance.String(), "slot_budget_mb", float64(budget)/1e6)
 	c.rebal.reset(c)
-	c.openTrace()
 	return nil
 }
 
@@ -361,7 +359,6 @@ func (c *expertCache) Stats() ExpertCacheStats {
 
 // logRequest logs the counters gained since the last call.
 func (c *expertCache) logRequest() {
-	startCPUProfile()
 	s := c.Stats()
 	d := s.sub(c.logged)
 	c.logged = s
@@ -370,9 +367,6 @@ func (c *expertCache) logRequest() {
 	}
 	top, _ := c.requestLayerStats(d)
 	slog.Info("Qwen expert cache request", "stats", d, "layer_misses", top)
-	if c.trace != nil {
-		c.trace.flush()
-	}
 	if d.Tokens > 0 {
 		per := func(ns int64) float64 { return float64(ns) / 1e6 / float64(d.Tokens) }
 		slog.Info("Qwen forward wall", "forward_wall_ms_per_token", per(forwardWall.Swap(0)),
@@ -516,9 +510,6 @@ func (c *expertCache) readAll(layer int, experts []int, dsts [][expertParts][]by
 func (c *expertCache) Close() {
 	c.closeOnce.Do(func() {
 		c.pf.settleAll()
-		if c.trace != nil {
-			c.trace.close()
-		}
 		c.store.Close()
 		c.scope.Close()
 	})

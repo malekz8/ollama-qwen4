@@ -146,6 +146,9 @@ func TestQwen4LoRAMatchesMergedDeltaNet(t *testing.T) {
 // separate projections' logits bit for bit (the side path is added after the
 // merged matmul's slices), and a request without the adapter is unchanged.
 func TestQwen4LoRAFusedMatchesUnfused(t *testing.T) {
+	prev := hcMetalKernels
+	hcMetalKernels = false
+	defer func() { hcMetalKernels = prev }()
 	dir := t.TempDir()
 	mlxtest.Run(t, func(t *mlxtest.T) {
 		f := tinyFixture(t, dir)

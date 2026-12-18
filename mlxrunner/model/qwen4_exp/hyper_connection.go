@@ -2,11 +2,18 @@ package qwen4_exp
 
 import (
 	"fmt"
+	"os"
+	"strings"
 
 	"github.com/ollama/ollama/mlx"
 	"github.com/ollama/ollama/mlxrunner/model"
 	"github.com/ollama/ollama/mlxrunner/nn"
 )
+
+// hcMetalKernels enables the custom fused Metal hyper-connection kernels
+// (mlx/qwen4_hc.go, on by default; OLLAMA_QWEN4_HC_METAL=off falls back to
+// the compiled MLX graph for strict 0-ULP comparison tests).
+var hcMetalKernels = !strings.EqualFold(strings.TrimSpace(os.Getenv("OLLAMA_QWEN4_HC_METAL")), "off")
 
 type hyperConnection struct {
 	Norm         *streamRMSNorm
@@ -18,6 +25,8 @@ type hyperConnection struct {
 	// CountBF16 is the stream count as a BF16 scalar, made once at load
 	// instead of a cast kernel per call (nil: cast per call).
 	CountBF16 *mlx.Array
+	// InvCount is 1/HCCount as FP32 scalar for fused Metal HC kernels.
+	InvCount *mlx.Array
 	// Eps is the norm epsilon as an array, made once at load.
 	Eps *mlx.Array
 }
@@ -33,8 +42,9 @@ func (h *hyperConnection) count(dtype mlx.DType, cfg *Config) *mlx.Array {
 // hoistConstants makes the per-call scalars once.
 func (h *hyperConnection) hoistConstants(cfg *Config) {
 	h.CountBF16 = mlx.NewScalarArray(float32(cfg.HCCount)).AsType(mlx.DTypeBFloat16)
+	h.InvCount = mlx.NewScalarArray(float32(1.0 / float64(cfg.HCCount)))
 	h.Eps = mlx.NewScalarArray(cfg.RMSNormEps)
-	mlx.Eval(h.CountBF16, h.Eps)
+	mlx.Eval(h.CountBF16, h.InvCount, h.Eps)
 }
 
 type hyperConnectionState struct {
@@ -166,7 +176,13 @@ func (h *hyperConnection) Prepare(residual *mlx.Array, cfg *Config) (*mlx.Array,
 	mix := h.InputMixUp.Forward(mixHidden)
 	mix = mlx.Reshape(mix, B, L, cfg.HCCount, cfg.HiddenSize)
 	streams := mlx.Reshape(normed, B, L, cfg.HCCount, cfg.HiddenSize)
-	branch := hyperConnectionMix(streams, mix, h.count(streams.DType(), cfg))
+	var branch *mlx.Array
+	if hcMetalKernels && fuseKernels && h.InvCount != nil {
+		branch = mlx.Qwen4HCMix(streams, mix, h.InvCount)
+	}
+	if branch == nil {
+		branch = hyperConnectionMix(streams, mix, h.count(streams.DType(), cfg))
+	}
 	return branch, hyperConnectionState{residual: residual, normed: normed, inject: inject}
 }
 
@@ -181,7 +197,13 @@ func (h *hyperConnection) Inject(state hyperConnectionState, branch *mlx.Array, 
 		logits = h.BlockInject.Forward(state.normed)
 	}
 	residual := mlx.Reshape(state.residual, B, L, cfg.HCCount, cfg.HiddenSize)
-	out := hyperConnectionInject(residual, branch, logits, h.count(logits.DType(), cfg))[0]
+	var out *mlx.Array
+	if hcMetalKernels && fuseKernels && h.InvCount != nil {
+		out = mlx.Qwen4HCInject(residual, branch, logits, h.InvCount)
+	}
+	if out == nil {
+		out = hyperConnectionInject(residual, branch, logits, h.count(logits.DType(), cfg))[0]
+	}
 	return mlx.Reshape(out, B, L, cfg.HCCount*cfg.HiddenSize)
 }
 
@@ -236,6 +258,12 @@ func (n *streamRMSNorm) forward(x *mlx.Array, eps float32, epsArray *mlx.Array) 
 	if epsArray == nil {
 		epsArray = mlx.NewScalarArray(eps)
 	}
-	normalized := streamRMSNormFn(x, n.Weight, epsArray)[0]
+	var normalized *mlx.Array
+	if hcMetalKernels && fuseKernels {
+		normalized = mlx.Qwen4StreamRMSNorm(x, n.Weight, epsArray)
+	}
+	if normalized == nil {
+		normalized = streamRMSNormFn(x, n.Weight, epsArray)[0]
+	}
 	return normalized.Reshape(originalShape...)
 }

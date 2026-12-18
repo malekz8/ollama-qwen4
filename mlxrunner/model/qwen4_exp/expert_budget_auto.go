@@ -2,6 +2,7 @@ package qwen4_exp
 
 import (
 	"fmt"
+	"os"
 	"os/exec"
 	"regexp"
 	"strconv"
@@ -16,16 +17,28 @@ import (
 // expert_budget_auto.go.)
 const (
 	defaultAutoBudgetMinMB = 2000
-	defaultAutoBudgetMaxMB = 5000
-	// What the model needs besides the slots: resident non-expert weights
-	// (attention, shared experts, routers, embeddings and head: 3.0 GB in the
-	// qwen4:35b-a3b-q4 manifest, plus the 8-bit MTP head with its experts:
-	// 0.96 GB), KV and recurrent state and scratch, and a margin for the
-	// rest of the system. The Engram tables are host-mapped and not counted;
-	// the MLX buffer cache is counted apart.
+	defaultAutoBudgetMaxMB = 5200
+	// Base resident non-expert weights + KV/scratch with full RAM embeddings
+	// (~3.0 GB non-expert + ~0.96 GB 8-bit MTP + ~0.54 GB KV/work = 4.5 GB).
+	// autoFixedBytes() subtracts SSD embedding savings (~540 MB) and smaller
+	// external MTP files (e.g. Q5_K saves ~320 MB) so auto-budgeting uses the
+	// real footprint and allocates ~4.8-5.2 GB of experts when Chrome is closed.
 	autoBudgetFixedBytes  = 4_500_000_000
-	autoBudgetMarginBytes = 2_000_000_000
+	autoBudgetMarginBytes = 3_500_000_000
 )
+
+func autoFixedBytes() int64 {
+	fixed := int64(autoBudgetFixedBytes)
+	if ssd, err := embedFromSSD(); err == nil && ssd {
+		fixed -= 540_000_000
+	}
+	if p := strings.TrimSpace(os.Getenv(envMTPFile)); p != "" && !strings.EqualFold(p, "off") {
+		if info, err := os.Stat(p); err == nil && info.Size() < 960_000_000 {
+			fixed -= 960_000_000 - info.Size()
+		}
+	}
+	return fixed
+}
 
 type autoBudget struct {
 	on         bool
@@ -57,7 +70,7 @@ func (a autoBudget) choose(reclaimable int64, err error, mlxCacheBytes int64) in
 	if err != nil {
 		return a.minB
 	}
-	b := reclaimable - autoBudgetFixedBytes - autoBudgetMarginBytes - mlxCacheBytes
+	b := reclaimable - autoFixedBytes() - autoBudgetMarginBytes - mlxCacheBytes
 	return min(a.maxB, max(a.minB, b))
 }
 
@@ -89,7 +102,25 @@ func usedFromVMStat(out string) (int64, error) {
 	return used, nil
 }
 
-// reclaimableMemory is total memory minus wired, anonymous and compressed pages.
+// wiredFromVMStat returns wired bytes from vm_stat output.
+func wiredFromVMStat(out string) (int64, error) {
+	m := vmPageSize.FindStringSubmatch(out)
+	if m == nil {
+		return 0, fmt.Errorf("vm_stat: no page size")
+	}
+	page, _ := strconv.ParseInt(m[1], 10, 64)
+	for _, l := range vmLine.FindAllStringSubmatch(out, -1) {
+		if l[1] == "Pages wired down" {
+			n, _ := strconv.ParseInt(l[2], 10, 64)
+			return n * page, nil
+		}
+	}
+	return 0, fmt.Errorf("vm_stat: no %q", "Pages wired down")
+}
+
+// reclaimableMemory returns physical RAM minus wired pages (matching Studio's
+// preflight and Bonsai's RAM gate so macOS may compress idle app pages while
+// keeping the resident expert bank at normal memory pressure).
 func reclaimableMemory() (int64, error) {
 	total, err := totalMemoryBytes()
 	if err != nil {
@@ -99,9 +130,9 @@ func reclaimableMemory() (int64, error) {
 	if err != nil {
 		return 0, fmt.Errorf("vm_stat: %w", err)
 	}
-	used, err := usedFromVMStat(string(out))
+	wired, err := wiredFromVMStat(string(out))
 	if err != nil {
 		return 0, err
 	}
-	return total - used, nil
+	return total - wired, nil
 }

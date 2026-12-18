@@ -76,7 +76,6 @@ func (m *Model) LogRequestStats() {
 		m.experts.logRequest()
 	}
 	m.writeMTPRouteStats()
-	writeRenormProbe()
 }
 
 // Close waits for the expert cache's reads and closes its blob files (the

@@ -112,30 +112,11 @@ func (s *expertSlots) forward(m *sparseMoE, xFlat, indices, scores *mlx.Array, c
 	grouped := c.grouped(rows)
 
 	idArray, weightArray := indices.AsType(mlx.DTypeInt32), scores.AsType(mlx.DTypeFloat32)
-	// The trace's look-ahead (route_trace.go) and the next layer's
-	// prefetch look-ahead ride on the routing sync.
-	lookIDs, lookProbs := c.traceLook(s, c.pf.residual, xFlat, rows)
 	look := c.pf.scores(s, xFlat, rows)
 	syncStart := time.Now()
 	evals := []*mlx.Array{idArray, weightArray}
 	if look != nil {
 		evals = append(evals, look)
-	}
-	for d := range lookIDs {
-		if lookIDs[d] != nil {
-			evals = append(evals, lookIDs[d], lookProbs[d])
-		}
-	}
-	var early *mlx.Array
-	var earlyResident []bool
-	if gpuSlots && !grouped && c.cfg.DirectSlots && c.cfg.Overlap {
-		if _, ok := s.slotViews(); ok {
-			// Router first, then the early gathers behind it (expert_gpu_slots.go).
-			early, earlyResident = s.earlyRoutes(xFlat, idArray)
-			mlx.AsyncEval(evals...)
-			mlx.AsyncEval(early)
-			s.setMarker(early)
-		}
 	}
 	mlx.Eval(evals...)
 	defer c.hostDone(c.syncDone(syncStart))
@@ -231,7 +212,9 @@ func (s *expertSlots) forward(m *sparseMoE, xFlat, indices, scores *mlx.Array, c
 		if c.cfg.Evict.LFU {
 			s.uses.visit(need, c.cfg.Evict.Decay)
 		}
-		s.visitHooks(ids, w, resident, keep, need, rows, lookIDs, lookProbs)
+		if c.hook != nil {
+			c.hook(expertVisit{layer: s.layer, rows: rows, ids: ids, weights: w, resident: resident, keep: keep, need: need})
+		}
 		c.pf.predict(s, look, rows)
 	}
 	defer func() {
@@ -256,32 +239,9 @@ func (s *expertSlots) forward(m *sparseMoE, xFlat, indices, scores *mlx.Array, c
 			kept = mlx.Mul(kept, mlx.Div(total, left))
 		}
 	}
-	var down *mlx.Array
-	if early != nil && len(need) > 0 && s.fits(need) {
-		down = s.finishEarly(early, earlyResident, xFlat, ids, keep, need, rows, k)
-	}
-	if down == nil {
-		down = s.run(xFlat, ids, keep, resident, need, rows, k, misses, dropped, grouped)
-	}
+	down := s.run(xFlat, ids, keep, resident, need, rows, k, misses, dropped, grouped)
 	s.setMarker(down)
 	return down, kept
-}
-
-// visitHooks hands a visit's routing to the test hook and the route trace.
-func (s *expertSlots) visitHooks(ids []int32, w []float32, resident, keep []bool, need []int32, rows int, lookIDs, lookProbs []*mlx.Array) {
-	c := s.cache
-	if c.hook != nil {
-		c.hook(expertVisit{layer: s.layer, rows: rows, ids: ids, weights: w, resident: resident, keep: keep, need: need})
-	}
-	if c.trace != nil {
-		traceIDs, traceW := make([][]int32, len(lookIDs)), make([][]float32, len(lookIDs))
-		for d := range lookIDs {
-			if lookIDs[d] != nil {
-				traceIDs[d], traceW[d] = lookIDs[d].Ints(), lookProbs[d].Floats()
-			}
-		}
-		c.trace.add(c.forwards, s.layer, rows, ids, w, resident, keep, traceIDs, traceW)
-	}
 }
 
 // run picks how a visit's kept routes run. Every path computes each kept
@@ -543,8 +503,12 @@ func (s *expertSlots) routeOutputs(xFlat *mlx.Array, ids, routes []int32, groupe
 		}
 		list[i] = route{p, int32(slot)}
 	}
-	if grouped {
+	// Sort multi-row verify routes by slot so repeated hot experts stay hot in
+	// L1/L2 across the verify batch (bit-identical: each route still runs qmv).
+	if grouped || xFlat.Dim(0) > 1 {
 		slices.SortStableFunc(list, func(a, b route) int { return cmp.Compare(a.slot, b.slot) })
+	}
+	if grouped {
 		for target := max(16, 4*s.slots); len(list) < target; {
 			list = append(list, list[n-1])
 		}

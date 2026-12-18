@@ -101,8 +101,6 @@ func Settings() []api.InklingSetting {
 	expert(ex, envDirectSlots, onOff(cfg.DirectSlots), onOff(def.DirectSlots), "write read experts straight into the slot banks (same bytes, fewer copies)").Unused = noCache
 	noDirect := unless("direct slots are off", !cfg.DirectSlots)
 	expert(ex, envOverlap, onOff(cfg.Overlap), onOff(def.Overlap), "run a visit's resident experts on the GPU while its missing ones are read (same result)").Unused = noDirect
-	gpu := add(ex, envGPUSlots, onOff(parseGPUSlots(os.Getenv(envGPUSlots))), "off", "on starts a visit's resident gathers on the GPU before its reads (needs direct slots and overlap)")
-	gpu.Unused = firstNonEmpty(noDirect, unless("overlap is off", !cfg.Overlap))
 	expert(ex, envEvict, cfg.Evict.String(), def.Evict.String(), "eviction: lru, lfu or lfu:DECAY").Unused = noCache
 	expert(ex, envSlotPlan, cfg.SlotPlan.String(), def.SlotPlan.String(), "slots per layer: uniform, lA-B=weight+..., auto[:PATH] or a slot_plan.py file").Unused = noCache
 	expert(ex, envSlotRebalance, cfg.Rebalance.String(), def.Rebalance.String(), "move slots between layers at request boundaries: off, on or on:N").Unused = noCache
@@ -191,6 +189,7 @@ func Settings() []api.InklingSetting {
 	const kern = "qwen4 kernels"
 	fuseOn, fuseErr := fuseFromEnv()
 	ignored(add(kern, envFuse, onOff(fuseOn), "on", "merged decode projections and fused small kernels (bit identical); off runs the unfused graph"), fuseErr, "on")
+	add(kern, "OLLAMA_QWEN4_HC_METAL", onOff(hcMetalKernels), "on", "fused Metal kernels for StreamRMSNorm, HCMix, and HCInject")
 	add(kern, envEagerCache, onOff(parseEagerCache(os.Getenv(envEagerCache))), "on", "evaluate each layer's cache writes as it goes; off leaves them to the forward's final evaluation")
 
 	// --- memory ---------------------------------------------------------------
@@ -216,32 +215,12 @@ func Settings() []api.InklingSetting {
 	}
 	add(dbg, envExpertEvents, ev, "on", "live per-token expert events at /api/inkling/experts, recorded only while read (off, or always: record without readers)").Unused = noCache
 	expert(dbg, envLayerStats, path(envLayerStats), "off", "append per-layer cache counters as one JSON line per request to this file").Unused = noCache
-	add(dbg, envRouteTrace, path(envRouteTrace), "off", "binary routing trace file").Unused = noCache
-	depth, depthErr := routeTraceDepthFrom(os.Getenv)
-	if depthErr != nil {
-		depth = 3
-	}
-	rd := add(dbg, envRouteTraceDepth, strconv.Itoa(depth), "3", "look-ahead depth the route trace records (0-4)")
-	rd.Unused = unless("no route trace", path(envRouteTrace) == "off")
-	if rd.Unused == "" {
-		ignored(rd, depthErr, "3")
-	}
 	add(dbg, envMTPRouteStats, path(envMTPRouteStats), "off", "count the experts the MTP head routes to, written to this file")
-	add(dbg, envMemlog, onOff(parseMemlog(os.Getenv(envMemlog))), "off", "1 logs MLX memory at each layer of every prefill forward")
 	prof := raw(envProfile)
 	if prof == "" {
 		prof = "off"
 	}
 	add(dbg, envProfile, prof, "off", "split times each layer stage; draft times the MTP drafter (both slow decoding)")
-	add(dbg, envCPUProfile, path(envCPUProfile), "off", "write a Go CPU profile of the runner to this file").Unused = noCache
-	add(dbg, envCPUProfileSeconds, strconv.Itoa(cpuProfileSeconds(os.Getenv(envCPUProfileSeconds))), strconv.Itoa(defaultCPUProfileSeconds),
-		"seconds the CPU profile runs").Unused = unless("no CPU profile", path(envCPUProfile) == "off")
-	add(dbg, envLayerProbe, path(envLayerProbe), "off", "analysis: write intermediate activations of the first rows to this file")
-	probeRows := add(dbg, envLayerProbeRows, strconv.Itoa(layerProbeRows(os.Getenv(envLayerProbeRows))), strconv.Itoa(defaultLayerProbeRows), "token rows the layer probe captures")
-	if path(envLayerProbe) == "off" {
-		probeRows.Unused = "no layer probe"
-	}
-	add(dbg, envRenormProbe, path(envRenormProbe), "off", "analysis (exact mode): per-layer renorm-vs-drop error sums written to this file")
 
 	rows := make([]api.InklingSetting, len(out))
 	for i, s := range out {

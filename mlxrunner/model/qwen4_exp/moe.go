@@ -159,8 +159,6 @@ func loadExpertGlobalScale(tensors map[string]*mlx.Array, base string, experts i
 func (m *sparseMoE) Forward(x *mlx.Array, cfg *Config) *mlx.Array {
 	indices, scores := m.route(x, cfg)
 	splitMark(&splitTimes.Router, indices, scores)
-	layerProbe.capture(probeRouterIdx, indices)
-	layerProbe.capture(probeRouterScore, scores)
 	if m.routeCounts != nil {
 		m.countRoutes(indices)
 	}
@@ -171,15 +169,13 @@ func (m *sparseMoE) Forward(x *mlx.Array, cfg *Config) *mlx.Array {
 	var down, shared *mlx.Array
 	if m.Slots != nil {
 		if fuseKernels {
-			// The shared expert does not depend on the routing: queue it
-			// right after the routing read, ahead of the visit's reads.
-			m.Slots.afterSync = func() {
-				shared = m.sharedExpert(x)
-				mlx.AsyncEval(shared)
-			}
+			// Launch the routing-independent shared expert BEFORE the routing
+			// sync so the GPU computes it while the CPU reads routing IDs and
+			// dispatches SSD expert reads.
+			shared = m.sharedExpert(x)
+			mlx.AsyncEval(shared)
 		}
 		down, scores = m.Slots.forward(m, xFlat, indexFlat, mlx.Reshape(scores, int32(rows), int32(topK)), cfg)
-		m.Slots.afterSync = nil
 	} else {
 		down = routeDown(m.GateUp, m.Down, xFlat, indexFlat, rows >= 64)
 	}
@@ -243,9 +239,6 @@ func (m *sparseMoE) weightRoutes(x, down, scores, shared *mlx.Array, cfg *Config
 
 	if shared == nil {
 		shared = m.sharedExpert(x)
-	}
-	if renormProbePath != "" && m.Slots != nil {
-		probeRenorm(m.Slots.layer, differentiated, scores, shared)
 	}
 	return mlx.Add(out, shared)
 }

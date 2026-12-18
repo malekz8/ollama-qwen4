@@ -152,6 +152,9 @@ func quantizeLinearAttention(t *mlxtest.T, m *Model, merge bool) {
 // gives the unfused graph's logits bit for bit, in greedy decoding and in
 // MTP speculative verify forwards (2-4 rows).
 func TestFusedModelMatchesUnfused(t *testing.T) {
+	prev := hcMetalKernels
+	hcMetalKernels = false
+	defer func() { hcMetalKernels = prev }()
 	dir := t.TempDir()
 	mlxtest.Run(t, func(t *mlxtest.T) {
 		f := tinyFixture(t, dir)

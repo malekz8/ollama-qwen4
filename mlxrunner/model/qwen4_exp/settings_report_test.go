@@ -101,9 +101,6 @@ func TestSettingsDefaults(t *testing.T) {
 	if m[envExpertTau].Unused != "" || m[envDraftShare].Unused != "" {
 		t.Errorf("threshold settings should be used by default: %+v %+v", m[envExpertTau], m[envDraftShare])
 	}
-	if m[envRouteTraceDepth].Unused == "" || m[envCPUProfileSeconds].Unused == "" || m[envLayerProbeRows].Unused == "" {
-		t.Errorf("trace/profile/probe details should be unused without their file")
-	}
 }
 
 func TestSettingsAutoBudget(t *testing.T) {
@@ -134,7 +131,6 @@ func TestSettingsFromEnv(t *testing.T) {
 	t.Setenv(envQwen4SpecLenient, "0.5")
 	t.Setenv(envQwen4SpecSlack, "0.3")
 	t.Setenv(envDraftVocab, vocab)
-	t.Setenv(envRouteTrace, filepath.Join(dir, "trace.bin"))
 	m := byName(Settings())
 
 	check := func(name, value, unused string) {
@@ -154,7 +150,6 @@ func TestSettingsFromEnv(t *testing.T) {
 	check(envQwen4SpecLenient, "0.5", "")
 	check(envQwen4SpecSlack, "0.3", "")
 	check(envDraftVocab, vocab, "")
-	check(envRouteTraceDepth, "3", "")
 	if s := m[envExpertTau]; s.Source != "env" {
 		t.Errorf("tau source %q", s.Source)
 	}

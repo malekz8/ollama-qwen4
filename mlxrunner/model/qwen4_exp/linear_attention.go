@@ -102,9 +102,6 @@ func (a *linearAttention) Forward(x *mlx.Array, b *batch.Batch, c cache.Layer, c
 		ba = mlx.Concatenate([]*mlx.Array{a.B.Forward(x), a.A.Forward(x)}, -1)
 	}
 	qkv, z, ba = a.LoRA.applyInputs(x, qkv, z, ba, b)
-	layerProbe.capture(probeDNQKV, qkv)
-	layerProbe.capture(probeDNZ, z)
-	layerProbe.capture(probeDNBA, ba)
 	z = mlx.Reshape(z, B, L, cfg.LinearNumValueHeads, cfg.LinearValueHeadDim)
 
 	convTail := cfg.LinearConvKernelDim - 1
@@ -124,15 +121,12 @@ func (a *linearAttention) Forward(x *mlx.Array, b *batch.Batch, c cache.Layer, c
 	}
 
 	convOut, convState := nn.CausalConv1D(b, qkv, a.Conv, int(convTail), options...)
-	layerProbe.capture(probeDNConv, convOut)
 	out, deltaState := nn.GatedDelta(b, convOut, ba, a.DtBias, a.AExp, options...)
-	layerProbe.capture(probeDNDelta, out)
 	outType := out.DType()
 	out = mlx.RMSNormFn(out, a.NormWeight, cfg.RMSNormEps)
 	// Qwen 4 uses a sigmoid Gated DeltaNet output gate rather than the SiLU
 	// gate used by Qwen3.5.
 	out = linearAttentionOutputGate(out.AsType(outType), z)
-	layerProbe.capture(probeDNGated, out)
 	gated := mlx.Reshape(out, B, L, valueDim)
 	out = a.LoRA.applyOutput(a.Out.Forward(gated), gated, b)
 	if recurrent != nil {

@@ -185,7 +185,7 @@ func (p *prefetcher) active() bool {
 
 // setResidual hands the look-ahead the running layer's residual.
 func (p *prefetcher) setResidual(x *mlx.Array) {
-	if p.active() || p.c.trace != nil {
+	if p.active() {
 		p.residual = x
 	}
 }
