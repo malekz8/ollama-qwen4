@@ -169,11 +169,15 @@ func (m *sparseMoE) Forward(x *mlx.Array, cfg *Config) *mlx.Array {
 	var down, shared *mlx.Array
 	if m.Slots != nil {
 		if fuseKernels {
-			// Launch the routing-independent shared expert BEFORE the routing
-			// sync so the GPU computes it while the CPU reads routing IDs and
-			// dispatches SSD expert reads.
-			shared = m.sharedExpert(x)
-			mlx.AsyncEval(shared)
+			// Launch the routing-independent shared expert right after the
+			// routing sync so it runs on GPU in parallel with CPU routing
+			// bookkeeping and SSD expert reads instead of delaying routing
+			// readback.
+			m.Slots.afterSync = func() {
+				shared = m.sharedExpert(x)
+				mlx.AsyncEval(shared)
+			}
+			defer func() { m.Slots.afterSync = nil }()
 		}
 		down, scores = m.Slots.forward(m, xFlat, indexFlat, mlx.Reshape(scores, int32(rows), int32(topK)), cfg)
 	} else {
@@ -224,6 +228,21 @@ func routeDown(gateUp, downBank *expertProjection, xFlat, indices *mlx.Array, so
 		return mlx.Reshape(mlx.Take(mlx.Squeeze(mlx.Squeeze(down, 2), 1), inverse, 0), rows, topK, hidden)
 	}
 	return mlx.Squeeze(down, 2)
+}
+
+// routeDownPresorted runs GatherQMM(..., sorted=true) on routes whose slot IDs
+// are already sorted ascending on CPU, avoiding both an MLX Argsort and
+// duplicate expert weight reads across verify rows.
+func routeDownPresorted(gateUp, downBank *expertProjection, xFlat, slotIDs *mlx.Array) *mlx.Array {
+	b, hidden := int32(slotIDs.Dim(0)), int32(xFlat.Dim(1))
+	x := mlx.Reshape(xFlat, b, 1, 1, hidden)
+	paired := gateUp.Forward(x, slotIDs, true)
+	mid := paired.Dim(-1) / 2
+	gate := paired.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(), mlx.Slice(0, mid))
+	up := paired.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(), mlx.Slice(mid, mlx.End))
+	hiddenAct := mlx.SwiGLU(gate, up)
+	down := downBank.Forward(hiddenAct, slotIDs, true)
+	return mlx.Squeeze(mlx.Squeeze(down, 2), 1)
 }
 
 // weightRoutes sums each token's route outputs down [rows, topK, H] by its

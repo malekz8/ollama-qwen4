@@ -554,6 +554,20 @@ func (s *Sampler) SpeculativeScores(seqID int, logits *mlx.Array, draftTokens *m
 	return slot.speculativeScores(s.withVec(s.ctx(slot.opts, hist, gate), logits), logits)
 }
 
+// CanUseRestrictedVocab reports whether seqID's sampling distribution can be
+// computed directly over a restricted sub-vocabulary (producing sparse local
+// IDs to be remapped back to global token IDs) with bit-identical semantics.
+func (s *Sampler) CanUseRestrictedVocab(seqID int) bool {
+	slot := s.byID[seqID]
+	if slot == nil {
+		return false
+	}
+	if slot.opts.usesHistory() || s.think != nil {
+		return false
+	}
+	return slot.opts.Temperature <= 0 || slot.opts.TopK > 0
+}
+
 // SampleDistribution draws from a precomputed distribution while advancing
 // seqID's deterministic RNG stream when a seed is configured.
 func (s *Sampler) SampleDistribution(seqID int, dist Distribution) *mlx.Array {

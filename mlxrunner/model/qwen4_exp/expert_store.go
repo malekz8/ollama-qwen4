@@ -117,7 +117,9 @@ type expertStore struct {
 	// chunkBytes > 0 splits each on-demand read into jobs of about that
 	// many bytes that all readers share (OLLAMA_QWEN4_READ_CHUNK_KB), so one
 	// missing expert reads at the SSD's queue depth instead of one reader's.
-	chunkBytes int64
+	chunkBytes     int64
+	chunkCacheFor  int64
+	precompChunks  [][][]expertSegment
 }
 
 type expertReadJob struct {
@@ -334,7 +336,11 @@ func openExpertStore(shape expertStoreShape, blobs map[string]string, quant map[
 func (s *expertStore) startReaders(readers int) {
 	readers = max(1, readers)
 	s.qcond = sync.NewCond(&s.qmu)
-	s.lowMax = max(1, min(3, readers-1))
+	if readers >= 8 {
+		s.lowMax = min(6, readers-2)
+	} else {
+		s.lowMax = max(1, min(3, readers-1))
+	}
 	for range readers {
 		s.workers.Add(1)
 		go s.worker()
@@ -411,7 +417,16 @@ var errStoreClosed = errors.New("Qwen expert store is closed")
 func (s *expertStore) submit(layer, expert int, dst [expertParts][]byte, done func(error)) {
 	var chunks [][]expertSegment
 	if s.chunkBytes > 0 {
-		chunks = s.chunks(layer)
+		s.qmu.Lock()
+		if s.chunkCacheFor != s.chunkBytes || len(s.precompChunks) != len(s.layers) {
+			s.precompChunks = make([][][]expertSegment, len(s.layers))
+			for l := range s.layers {
+				s.precompChunks[l] = s.chunks(l)
+			}
+			s.chunkCacheFor = s.chunkBytes
+		}
+		chunks = s.precompChunks[layer]
+		s.qmu.Unlock()
 	}
 	s.qmu.Lock()
 	if s.closed {

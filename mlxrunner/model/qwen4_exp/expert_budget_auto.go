@@ -17,7 +17,7 @@ import (
 // expert_budget_auto.go.)
 const (
 	defaultAutoBudgetMinMB = 2000
-	defaultAutoBudgetMaxMB = 5200
+	defaultAutoBudgetMaxMB = 5600
 	// Base resident non-expert weights + KV/scratch with full RAM embeddings
 	// (~3.0 GB non-expert + ~0.96 GB 8-bit MTP + ~0.54 GB KV/work = 4.5 GB).
 	// autoFixedBytes() subtracts SSD embedding savings (~540 MB) and smaller

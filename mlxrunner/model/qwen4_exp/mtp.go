@@ -73,6 +73,16 @@ func (m *mtpDraft) Unembed(x *mlx.Array) *mlx.Array {
 	return (*Model)(m).Unembed(x)
 }
 
+// UnembedRestricted returns the compact restricted-vocabulary logits [B, L, V_sub]
+// together with their global token IDs [V_sub] when OLLAMA_QWEN4_DRAFT_VOCAB is active,
+// avoiding the full-vocabulary -inf scatter and full-vocabulary top-k/top-p scan.
+func (m *mtpDraft) UnembedRestricted(x *mlx.Array) (*mlx.Array, *mlx.Array) {
+	if m.DraftVocab == nil {
+		return nil, nil
+	}
+	return m.DraftVocab.Head.Forward(x), m.DraftVocab.IDs
+}
+
 func (m *mtpDraft) Forward(b *batch.Batch, _, draftCaches []cache.Layer) (hidden, auxHidden *mlx.Array) {
 	B, L := int32(b.InputIDs.Dim(0)), int32(b.InputIDs.Dim(1))
 	var mrope []int32

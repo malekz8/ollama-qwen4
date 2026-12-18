@@ -121,7 +121,7 @@ type expertCacheConfig struct {
 
 func defaultExpertCacheConfig() expertCacheConfig {
 	return expertCacheConfig{
-		Tau: defaultExpertTau, Readers: 8, ReadChunkKB: 1024, MLXCacheMB: defaultMLXCacheMB,
+		Tau: defaultExpertTau, Readers: 16, ReadChunkKB: 256, MLXCacheMB: defaultMLXCacheMB,
 		DirectSlots: true, Overlap: true, SkipDropped: true,
 		Prefetch: defaultPrefetchConfig(), DraftRows: defaultDraftRowPolicy,
 	}

@@ -331,12 +331,28 @@ func (d *mtpDraftSession) propose(current *mlx.Array, maxTokens int) (out *draft
 					Layout:       d.layout,
 				}, cache.Layers(spec.targets), cache.Layers(spec.draftKV))
 			}
-			// Unembed only the row being sampled, never the batch.
-			stepLogits := spec.draft.Unembed(hidden).Squeeze(1)
+			// Unembed only the row being sampled, never the batch. When the drafter
+			// restricts its head vocabulary and the slot can sample over compact
+			// sub-vocab logits directly, skip the full-vocab -inf scatter and scan.
+			var dist sampler.Distribution
+			if rd, ok := spec.draft.(interface {
+				UnembedRestricted(*mlx.Array) (*mlx.Array, *mlx.Array)
+			}); ok && r.Sampler.CanUseRestrictedVocab(spec.slotID) {
+				if subLogits, vocabIDs := rd.UnembedRestricted(hidden); subLogits != nil && vocabIDs != nil {
+					dist = r.Sampler.Distribution(spec.slotID, subLogits.Squeeze(1), prefix)
+					if dist.IDs != nil {
+						dist.IDs = vocabIDs.TakeAxis(mlx.Flatten(dist.IDs), 0).Reshape(dist.IDs.Dims()...)
+					} else {
+						// Dense fallback (e.g. top_k >= sub-vocab): fall back to full unembed
+						dist = r.Sampler.Distribution(spec.slotID, spec.draft.Unembed(hidden).Squeeze(1), prefix)
+					}
+				}
+			}
+			if dist.Probs == nil {
+				stepLogits := spec.draft.Unembed(hidden).Squeeze(1)
+				dist = r.Sampler.Distribution(spec.slotID, stepLogits, prefix)
+			}
 			lastHidden = auxHidden
-			// The chain's earlier drafts ride along as the row's history, so
-			// penalties shape proposals the same way they shape validation.
-			dist := r.Sampler.Distribution(spec.slotID, stepLogits, prefix)
 			nextToken := r.Sampler.SampleDistribution(spec.slotID, dist)
 
 			lastToken = nextToken.ExpandDims(-1)

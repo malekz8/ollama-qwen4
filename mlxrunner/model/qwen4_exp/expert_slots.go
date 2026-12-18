@@ -262,6 +262,14 @@ func (s *expertSlots) run(xFlat *mlx.Array, ids []int32, keep, resident []bool, 
 	if dropped == 0 {
 		if s.fits(need) {
 			s.load(need)
+			if !grouped && c.cfg.Mode == expertModeThreshold && rows <= 16 && len(ids) >= 8 {
+				all := make([]int32, len(ids))
+				for i := range all {
+					all[i] = int32(i)
+				}
+				out, order := s.routeOutputs(xFlat, ids, all, false)
+				return assembleRoutes([]*mlx.Array{out}, [][]int32{order}, nil, rows, k, xFlat.Dim(1))
+			}
 			return routeDown(s.gateUp, s.down, xFlat, s.slotArray(ids, rows, k, nil), grouped)
 		}
 		return s.segmentedRoutes(xFlat, ids, nil, need, grouped)
@@ -503,9 +511,11 @@ func (s *expertSlots) routeOutputs(xFlat *mlx.Array, ids, routes []int32, groupe
 		}
 		list[i] = route{p, int32(slot)}
 	}
-	// Sort multi-row verify routes by slot so repeated hot experts stay hot in
-	// L1/L2 across the verify batch (bit-identical: each route still runs qmv).
-	if grouped || xFlat.Dim(0) > 1 {
+	// Sort routes by slot on CPU when grouped, multi-row verify, or threshold
+	// decode/verify (rows <= 16, where GatherQMM sorted=true eliminates
+	// duplicate expert DRAM reads while staying bitwise identical to qmv).
+	usePresorted := !grouped && s.cache.cfg.Mode == expertModeThreshold && xFlat.Dim(0) <= 16 && n >= 8
+	if grouped || usePresorted || xFlat.Dim(0) > 1 {
 		slices.SortStableFunc(list, func(a, b route) int { return cmp.Compare(a.slot, b.slot) })
 	}
 	if grouped {
@@ -524,7 +534,12 @@ func (s *expertSlots) routeOutputs(xFlat *mlx.Array, ids, routes []int32, groupe
 		}
 	}
 	x := mlx.Take(xFlat, mlx.FromValues(tokenRows, b), 0)
-	down := routeDown(s.gateUp, s.down, x, mlx.FromValues(slotIDs, b, 1), grouped).Reshape(b, xFlat.Dim(1))
+	var down *mlx.Array
+	if usePresorted {
+		down = routeDownPresorted(s.gateUp, s.down, x, mlx.FromValues(slotIDs, b, 1))
+	} else {
+		down = routeDown(s.gateUp, s.down, x, mlx.FromValues(slotIDs, b, 1), grouped).Reshape(b, xFlat.Dim(1))
+	}
 	if b > n {
 		down = down.Slice(mlx.Slice(0, n), mlx.Slice())
 	}
