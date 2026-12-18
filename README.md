@@ -4,11 +4,23 @@
   </a>
 </p>
 
-> **This is an unofficial fork** of Ollama v0.40.17 (branch `inkling-ssd`) that runs
-> [Inkling-2-Mini](https://huggingface.co/mlx-community/Inkling-2-Mini-oQ2.5e-mtp) (26B looped MoE, 3.4B active) on
-> a 16 GB Apple-silicon Mac by keeping only part of its experts in RAM and streaming the rest from the SSD.
-> Start with [REPORT.md](REPORT.md) (features, how to build and test, results); design notes in
-> [INKLING.md](INKLING.md) and [PREFETCH-DESIGN.md](PREFETCH-DESIGN.md). Not affiliated with Ollama or Thinking Machines.
+> **This is an unofficial fork** of Ollama v0.40.17 that runs **Qwen4-35B-A3B** (MoE, ~3B active; the unsloth
+> MLX 4-bit export) on a 16 GB Apple-silicon Mac. It keeps only part of the experts in RAM and streams the rest
+> from the SSD. The model code is in [`mlxrunner/model/qwen4_exp`](mlxrunner/model/qwen4_exp) and the importer in
+> [`create/qwen4_exp.go`](create/qwen4_exp.go).
+>
+> - **Speed and quality:** the 4-bit weights measure KLD 0.021 against the official bf16 model. The SSD expert
+>   cache and MTP speculative decoding (with the Dec 7 MTP update as a Q5_K file and slack acceptance 0.3) keep the
+>   total under 0.05 at about 17 tok/s sampled. The latest commit (`3c3ee7e`) reports 30.65 tok/s at KLD ≤ 0.05
+>   with presorted GatherQMM and a 16-reader NVMe plan. Measurements and settings are in
+>   [runs/NOTES-qwen4.md](runs/NOTES-qwen4.md), and the KLD tool is [`cmd/qwen4-kld`](cmd/qwen4-kld).
+> - **Install:** [`install/install.sh`](install/install.sh) installs the build as a login service on port 11435,
+>   beside the stock Ollama app. Its `QWEN4_*` options (expert budget, prefetch, MTP file, slack, LoRA) are listed
+>   at the top of the script.
+> - **Inkling:** this fork grew out of the Inkling-2-Mini SSD-expert fork, and Inkling still runs here. Its docs
+>   are in [REPORT.md](REPORT.md), [INKLING.md](INKLING.md) and [PREFETCH-DESIGN.md](PREFETCH-DESIGN.md).
+>
+> Not affiliated with Ollama, Qwen/Alibaba or Thinking Machines. Below is Ollama's upstream README.
 
 # Ollama
 
