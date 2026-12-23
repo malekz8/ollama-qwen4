@@ -24,6 +24,10 @@ type Options struct {
 	// token's log-probability. TopLogprobs (when > 0) adds top-K pairs.
 	Logprobs    bool
 	TopLogprobs int
+
+	// DisableThinkBias turns off the sampler's think-only marker bias for
+	// this slot (used when a request passes think_bias=false).
+	DisableThinkBias bool
 }
 
 // Result bundles the outputs of one decode step. Logprob/TopTokens/
@@ -198,6 +202,9 @@ type Sampler struct {
 	// think is the think-only logit bias (think.go); nil when off.
 	think                           *ThinkBias
 	thinkVec, thinkOpen, thinkClose *mlx.Array
+
+	// dry is the host-tracked DRY n-gram repetition breaker (dry.go); nil when off.
+	dry *DRYConfig
 }
 
 type slotState struct {
@@ -205,6 +212,7 @@ type slotState struct {
 	historyLen    int
 	randomCounter uint64
 	thinking      *mlx.Array // [1,1] think gate (think.go); nil when the bias is off
+	dryHist       []int32    // recent committed token IDs for DRY matching (dry.go)
 }
 
 type slotCtx struct {
@@ -212,6 +220,8 @@ type slotCtx struct {
 	history *mlx.Array // 2D [B, W] when penalties are configured; nil otherwise
 	think   *mlx.Array // [B,1] think gate; nil when the bias is off
 	vec     *mlx.Array // [1,V] think bias row, with think
+	dry     *DRYConfig
+	dryRows [][]int32 // [R][]int32 per-row histories when dry != nil
 }
 
 // New constructs an empty sampler with no registered slots. numCtx is
@@ -276,9 +286,14 @@ func (s *Sampler) Add(seqID int, opts Options, priorTokens []int32) {
 	}
 
 	opts = opts.normalize(s.numCtx)
+	var gate *mlx.Array
+	if !opts.DisableThinkBias {
+		gate = s.newThinkGate(priorTokens)
+	}
 	slot := &slotState{
 		opts:     opts,
-		thinking: s.newThinkGate(priorTokens),
+		thinking: gate,
+		dryHist:  s.seedDRY(priorTokens),
 	}
 
 	// Grow the pool to hold this slot's row. The pool is lazy — the first
@@ -410,6 +425,7 @@ func (s *Sampler) Remove(seqID int) {
 // New-equivalent state so it may be reused.
 func (s *Sampler) Free() {
 	think := s.think
+	dry := s.dry
 	s.scope.Close()
 	*s = Sampler{
 		byID:        make(map[int]*slotState),
@@ -418,6 +434,7 @@ func (s *Sampler) Free() {
 		scope:       mlx.NewScope(),
 	}
 	s.SetThinkBias(think)
+	s.SetDRY(dry)
 }
 
 // Sample draws one token per row of logits ([B,V]); seqIDs[i] names the
@@ -469,11 +486,15 @@ func (s *Sampler) Sample(seqIDs []int, logits *mlx.Array) Result {
 	return res
 }
 
-// ctx builds a slot context with an optional think gate.
-func (s *Sampler) ctx(opts Options, history, gate *mlx.Array) *slotCtx {
+// ctx builds a slot context with optional think gate and DRY histories.
+func (s *Sampler) ctx(opts Options, history, gate *mlx.Array, dryRows [][]int32) *slotCtx {
 	c := &slotCtx{opts: opts, history: history}
 	if gate != nil && s.think != nil {
 		c.think = gate
+	}
+	if s.dry != nil && len(dryRows) > 0 {
+		c.dry = s.dry
+		c.dryRows = dryRows
 	}
 	return c
 }
@@ -497,6 +518,7 @@ func (s *Sampler) Distribution(seqID int, logits *mlx.Array, draftTokens *mlx.Ar
 	slot, logits, draftTokens := s.speculativeInputs("Distribution", seqID, logits, draftTokens)
 	rows := logits.Dim(0)
 	gate := s.chainGates(slot, draftTokens, rows)
+	dryRows := s.dryChainHists(slot, draftTokens, rows)
 
 	var hist *mlx.Array
 	if slot.opts.usesHistory() {
@@ -504,12 +526,12 @@ func (s *Sampler) Distribution(seqID int, logits *mlx.Array, draftTokens *mlx.Ar
 			panic(fmt.Sprintf("sample.Sampler.Distribution: seqID %d has no history", seqID))
 		}
 		if slot.historyLen < slot.opts.RepeatLastN {
-			return s.speculativeDistributionSerial(slot, logits, draftTokens, gate)
+			return s.speculativeDistributionSerial(slot, logits, draftTokens, gate, dryRows)
 		}
 		hist = s.speculativeHistory(slot, draftTokens, rows)
 	}
 
-	return slot.distribution(s.withVec(s.ctx(slot.opts, hist, gate), logits), logits)
+	return slot.distribution(s.withVec(s.ctx(slot.opts, hist, gate, dryRows), logits), logits)
 }
 
 // SampleCandidates samples a proposal over model-selected unique IDs and scores
@@ -539,6 +561,7 @@ func (s *Sampler) SpeculativeScores(seqID int, logits *mlx.Array, draftTokens *m
 	slot, logits, draftTokens := s.speculativeInputs("SpeculativeScores", seqID, logits, draftTokens)
 	rows := logits.Dim(0)
 	gate := s.chainGates(slot, draftTokens, rows)
+	dryRows := s.dryChainHists(slot, draftTokens, rows)
 
 	var hist *mlx.Array
 	if slot.opts.usesHistory() {
@@ -546,12 +569,12 @@ func (s *Sampler) SpeculativeScores(seqID int, logits *mlx.Array, draftTokens *m
 			panic(fmt.Sprintf("sample.Sampler.SpeculativeScores: seqID %d has no history", seqID))
 		}
 		if slot.historyLen < slot.opts.RepeatLastN {
-			return s.speculativeScoresSerial(slot, logits, draftTokens, gate)
+			return s.speculativeScoresSerial(slot, logits, draftTokens, gate, dryRows)
 		}
 		hist = s.speculativeHistory(slot, draftTokens, rows)
 	}
 
-	return slot.speculativeScores(s.withVec(s.ctx(slot.opts, hist, gate), logits), logits)
+	return slot.speculativeScores(s.withVec(s.ctx(slot.opts, hist, gate, dryRows), logits), logits)
 }
 
 // CanUseRestrictedVocab reports whether seqID's sampling distribution can be
@@ -562,7 +585,7 @@ func (s *Sampler) CanUseRestrictedVocab(seqID int) bool {
 	if slot == nil {
 		return false
 	}
-	if slot.opts.usesHistory() || s.think != nil {
+	if slot.opts.usesHistory() || (s.think != nil && !slot.opts.DisableThinkBias) || s.dry != nil {
 		return false
 	}
 	return slot.opts.Temperature <= 0 || slot.opts.TopK > 0
@@ -628,6 +651,7 @@ func (s *Sampler) Commit(seqID int, tokens []int32) {
 		panic(fmt.Sprintf("sample.Sampler.Commit: seqID %d not registered", seqID))
 	}
 	s.commitThink(slot, tokens)
+	s.appendDRY(slot, tokens)
 	if !slot.opts.usesHistory() {
 		return
 	}
@@ -653,7 +677,7 @@ func (s *Sampler) Commit(seqID int, tokens []int32) {
 	slot.historyLen += len(tokens)
 }
 
-func (s *Sampler) speculativeDistributionSerial(slot *slotState, logits *mlx.Array, draftTokens *mlx.Array, gate *mlx.Array) Distribution {
+func (s *Sampler) speculativeDistributionSerial(slot *slotState, logits *mlx.Array, draftTokens *mlx.Array, gate *mlx.Array, dryRows [][]int32) Distribution {
 	rows := logits.Dim(0)
 	draftCount := 0
 	if draftTokens != nil {
@@ -686,13 +710,17 @@ func (s *Sampler) speculativeDistributionSerial(slot *slotState, logits *mlx.Arr
 		if gate != nil {
 			rowGate = gate.Slice(mlx.Slice(i, i+1), mlx.Slice())
 		}
-		dists = append(dists, slot.distribution(s.withVec(s.ctx(slot.opts, hist, rowGate), rowLogits), rowLogits))
+		var rowDRY [][]int32
+		if i < len(dryRows) {
+			rowDRY = dryRows[i : i+1]
+		}
+		dists = append(dists, slot.distribution(s.withVec(s.ctx(slot.opts, hist, rowGate, rowDRY), rowLogits), rowLogits))
 	}
 	return ConcatenateDistributions(dists)
 }
 
-func (s *Sampler) speculativeScoresSerial(slot *slotState, logits *mlx.Array, draftTokens *mlx.Array, gate *mlx.Array) *mlx.Array {
-	return s.speculativeDistributionSerial(slot, logits, draftTokens, gate).LogProbs(logits.Dim(logits.NumDims() - 1))
+func (s *Sampler) speculativeScoresSerial(slot *slotState, logits *mlx.Array, draftTokens *mlx.Array, gate *mlx.Array, dryRows [][]int32) *mlx.Array {
+	return s.speculativeDistributionSerial(slot, logits, draftTokens, gate, dryRows).LogProbs(logits.Dim(logits.NumDims() - 1))
 }
 
 func (s *Sampler) speculativeHistory(slot *slotState, draftTokens *mlx.Array, rows int) *mlx.Array {
@@ -781,11 +809,26 @@ func (s *Sampler) sampleTokensUniform(slots []*slotState, opts Options, logits *
 		}
 	}
 
-	ctx := s.withVec(s.ctx(opts, hist, s.slotGates(slots)), logits)
+	var dryRows [][]int32
+	if s.dry != nil {
+		dryRows = make([][]int32, B)
+		for i, slot := range slots {
+			dryRows[i] = slot.dryHist
+		}
+	}
+	ctx := s.withVec(s.ctx(opts, hist, s.slotGates(slots), dryRows), logits)
 	// Use the first slot to sample all rows with their shared options.
 	// canBatch routes seeded stochastic batches through per-slot sampling.
 	token := slots[0].sample(ctx, logits)
 	s.advanceThink(slots, token)
+	if s.dry != nil {
+		ids := token.Ints()
+		for i, slot := range slots {
+			if i < len(ids) {
+				s.appendDRY(slot, ids[i:i+1])
+			}
+		}
+	}
 	if !opts.usesHistory() {
 		return token
 	}
@@ -823,12 +866,24 @@ func (s *Sampler) sampleTokensSerial(slots []*slotState, logits *mlx.Array) *mlx
 			)
 		}
 
-		ctx := s.withVec(s.ctx(slot.opts, hist, slot.thinking), row)
+		var rowDRY [][]int32
+		if s.dry != nil {
+			rowDRY = [][]int32{slot.dryHist}
+		}
+		ctx := s.withVec(s.ctx(slot.opts, hist, slot.thinking, rowDRY), row)
 		perSlotTokens[i] = slot.sample(ctx, row)
 	}
 
 	token := mlx.Concatenate(perSlotTokens, 0)
 	s.advanceThink(slots, token)
+	if s.dry != nil {
+		ids := token.Ints()
+		for i, slot := range slots {
+			if i < len(ids) {
+				s.appendDRY(slot, ids[i:i+1])
+			}
+		}
+	}
 
 	if s.history != nil {
 		// For each writing slot collect its flat (row-major) pool offset
@@ -898,6 +953,9 @@ func (slot *slotState) baseScores(ctx *slotCtx, logits *mlx.Array) *mlx.Array {
 	scores := logits
 	if slot.opts.usesHistory() {
 		scores = penalty(ctx, scores)
+	}
+	if ctx.dry != nil && len(ctx.dryRows) > 0 {
+		scores = applyDRYRows(scores, ctx.dryRows, ctx.think, ctx.dry)
 	}
 	if ctx.think != nil && ctx.vec != nil {
 		bias := ctx.think.Multiply(ctx.vec)

@@ -257,11 +257,6 @@ func planPrequantExpertGroup(group string, weights []SourceTensor, fused map[str
 // ok=false when name is not a prequantized weight (a companion or a plain
 // tensor).
 func matchPrequant(name string, inv Inventory) (BlobSpec, []string, bool) {
-	if inv.Config.Architecture() == inkling2Architecture {
-		if spec, ok := inkling2ExpertBank(name, inv); ok {
-			return spec, []string{name + "_scale"}, true
-		}
-	}
 	for _, p := range prequantPatterns {
 		base, ok := strings.CutSuffix(name, p.weightSuffix)
 		if !ok {

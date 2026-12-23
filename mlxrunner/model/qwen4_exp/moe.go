@@ -4,6 +4,7 @@ import (
 	"fmt"
 
 	"github.com/ollama/ollama/mlx"
+	"github.com/ollama/ollama/mlxrunner/batch"
 	"github.com/ollama/ollama/mlxrunner/model"
 	"github.com/ollama/ollama/mlxrunner/nn"
 )
@@ -26,6 +27,12 @@ type sparseMoE struct {
 	// cache (expert_slots.go) holding only some of the layer's experts; the
 	// gathers then run on slot ids.
 	Slots *expertSlots
+
+	// SharedLoRA and ExpertLoRA hold runtime adapter side paths for the shared
+	// expert and routed experts (lora.go, lora_experts.go). Exported so
+	// mlx.Collect retains their arrays.
+	SharedLoRA sharedExpertLoRAs
+	ExpertLoRA expertLoRAs
 }
 
 type denseMLP struct {
@@ -157,6 +164,10 @@ func loadExpertGlobalScale(tensors map[string]*mlx.Array, base string, experts i
 }
 
 func (m *sparseMoE) Forward(x *mlx.Array, cfg *Config) *mlx.Array {
+	return m.forwardBatch(x, nil, cfg)
+}
+
+func (m *sparseMoE) forwardBatch(x *mlx.Array, b *batch.Batch, cfg *Config) *mlx.Array {
 	indices, scores := m.route(x, cfg)
 	splitMark(&splitTimes.Router, indices, scores)
 	if m.routeCounts != nil {
@@ -166,6 +177,7 @@ func (m *sparseMoE) Forward(x *mlx.Array, cfg *Config) *mlx.Array {
 	rows, topK := dims[0]*dims[1], int(cfg.NumExpertsPerTok)
 	xFlat := mlx.Reshape(x, int32(rows), cfg.HiddenSize)
 	indexFlat := mlx.Reshape(indices, int32(rows), int32(topK))
+	activeExp := m.ExpertLoRA.active(b)
 	var down, shared *mlx.Array
 	if m.Slots != nil {
 		if fuseKernels {
@@ -174,16 +186,16 @@ func (m *sparseMoE) Forward(x *mlx.Array, cfg *Config) *mlx.Array {
 			// bookkeeping and SSD expert reads instead of delaying routing
 			// readback.
 			m.Slots.afterSync = func() {
-				shared = m.sharedExpert(x)
+				shared = m.sharedExpert(x, b)
 				mlx.AsyncEval(shared)
 			}
 			defer func() { m.Slots.afterSync = nil }()
 		}
-		down, scores = m.Slots.forward(m, xFlat, indexFlat, mlx.Reshape(scores, int32(rows), int32(topK)), cfg)
+		down, scores = m.Slots.forward(m, xFlat, indexFlat, mlx.Reshape(scores, int32(rows), int32(topK)), activeExp, cfg)
 	} else {
-		down = routeDown(m.GateUp, m.Down, xFlat, indexFlat, rows >= 64)
+		down = routeDownWithLoRA(m.GateUp, m.Down, xFlat, indexFlat, rows >= 64, activeExp)
 	}
-	return m.weightRoutes(x, down, scores, shared, cfg)
+	return m.weightRoutes(x, down, scores, shared, b, cfg)
 }
 
 // route is the router: softmax over the experts, the top-k by probability
@@ -207,6 +219,10 @@ func (m *sparseMoE) route(x *mlx.Array, cfg *Config) (indices, scores *mlx.Array
 // kernel. Each route's output depends only on its row and expert, so a
 // subset of routes computed by the same kernel gives the same values.
 func routeDown(gateUp, downBank *expertProjection, xFlat, indices *mlx.Array, sorted bool) *mlx.Array {
+	return routeDownWithLoRA(gateUp, downBank, xFlat, indices, sorted, nil)
+}
+
+func routeDownWithLoRA(gateUp, downBank *expertProjection, xFlat, indices *mlx.Array, sorted bool, active []activeExpertLoRA) *mlx.Array {
 	rows, topK, hidden := int32(indices.Dim(0)), int32(indices.Dim(1)), int32(xFlat.Dim(1))
 	x := mlx.Reshape(xFlat, rows, 1, 1, hidden)
 	var inverse *mlx.Array
@@ -219,11 +235,13 @@ func routeDown(gateUp, downBank *expertProjection, xFlat, indices *mlx.Array, so
 	}
 
 	paired := gateUp.Forward(x, indices, sorted)
+	paired = applyGateUpLoRA(paired, x, indices, sorted, active)
 	mid := paired.Dim(-1) / 2
 	gate := paired.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(), mlx.Slice(0, mid))
 	up := paired.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(), mlx.Slice(mid, mlx.End))
 	hiddenAct := mlx.SwiGLU(gate, up)
 	down := downBank.Forward(hiddenAct, indices, sorted)
+	down = applyDownLoRA(down, hiddenAct, indices, sorted, active)
 	if sorted {
 		return mlx.Reshape(mlx.Take(mlx.Squeeze(mlx.Squeeze(down, 2), 1), inverse, 0), rows, topK, hidden)
 	}
@@ -233,22 +251,24 @@ func routeDown(gateUp, downBank *expertProjection, xFlat, indices *mlx.Array, so
 // routeDownPresorted runs GatherQMM(..., sorted=true) on routes whose slot IDs
 // are already sorted ascending on CPU, avoiding both an MLX Argsort and
 // duplicate expert weight reads across verify rows.
-func routeDownPresorted(gateUp, downBank *expertProjection, xFlat, slotIDs *mlx.Array) *mlx.Array {
+func routeDownPresorted(gateUp, downBank *expertProjection, xFlat, slotIDs *mlx.Array, active []activeExpertLoRA) *mlx.Array {
 	b, hidden := int32(slotIDs.Dim(0)), int32(xFlat.Dim(1))
 	x := mlx.Reshape(xFlat, b, 1, 1, hidden)
 	paired := gateUp.Forward(x, slotIDs, true)
+	paired = applyGateUpLoRA(paired, x, slotIDs, true, active)
 	mid := paired.Dim(-1) / 2
 	gate := paired.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(), mlx.Slice(0, mid))
 	up := paired.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(), mlx.Slice(mid, mlx.End))
 	hiddenAct := mlx.SwiGLU(gate, up)
 	down := downBank.Forward(hiddenAct, slotIDs, true)
+	down = applyDownLoRA(down, hiddenAct, slotIDs, true, active)
 	return mlx.Squeeze(mlx.Squeeze(down, 2), 1)
 }
 
 // weightRoutes sums each token's route outputs down [rows, topK, H] by its
 // routing scores and adds the gated shared expert (shared, or computed here
 // when nil).
-func (m *sparseMoE) weightRoutes(x, down, scores, shared *mlx.Array, cfg *Config) *mlx.Array {
+func (m *sparseMoE) weightRoutes(x, down, scores, shared *mlx.Array, b *batch.Batch, cfg *Config) *mlx.Array {
 	dims := x.Dims()
 	B, L := int32(dims[0]), int32(dims[1])
 	topK := cfg.NumExpertsPerTok
@@ -257,20 +277,26 @@ func (m *sparseMoE) weightRoutes(x, down, scores, shared *mlx.Array, cfg *Config
 	out := mlx.Sum(mlx.Mul(differentiated, mlx.ExpandDims(scores, -1)), 2, false)
 
 	if shared == nil {
-		shared = m.sharedExpert(x)
+		shared = m.sharedExpert(x, b)
 	}
 	return mlx.Add(out, shared)
 }
 
 // sharedExpert is the gated shared expert of x [B, L, H].
-func (m *sparseMoE) sharedExpert(x *mlx.Array) *mlx.Array {
+func (m *sparseMoE) sharedExpert(x *mlx.Array, b *batch.Batch) *mlx.Array {
+	var gate, up, gateScalar *mlx.Array
 	if m.SharedIn != nil && fuseKernels && x.Dim(0)*x.Dim(1) <= mergedRowsMax {
 		p := m.SharedIn.forward(x)
-		shared := m.Shared.DownProj.Forward(mlx.SwiGLU(p[0], p[1]))
-		return mlx.Mul(shared, mlx.Sigmoid(p[2]))
+		gate, up, gateScalar = p[0], p[1], p[2]
+	} else {
+		gate = m.Shared.GateProj.Forward(x)
+		up = m.Shared.UpProj.Forward(x)
+		gateScalar = m.SharedGate.Forward(x)
 	}
-	shared := m.Shared.Forward(x)
-	return mlx.Mul(shared, mlx.Sigmoid(m.SharedGate.Forward(x)))
+	gate, up = m.SharedLoRA.applyInputs(x, gate, up, b)
+	act := mlx.SwiGLU(gate, up)
+	shared := m.SharedLoRA.applyOutput(m.Shared.DownProj.Forward(act), act, b)
+	return mlx.Mul(shared, mlx.Sigmoid(gateScalar))
 }
 
 func hasExpertBank(tensors map[string]*mlx.Array, base string) bool {

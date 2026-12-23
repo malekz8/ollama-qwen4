@@ -108,23 +108,27 @@ func (r *recency) reset() {
 	clear(r.last)
 }
 
-// observeVisit counts a visit's routes and, for decode visits, the reuse
-// positions of its needed experts.
+// observeVisit counts a visit's routes and, when layer stats or slot
+// rebalancing is active, records decode reuse stack positions.
 func (s *expertSlots) observeVisit(rows, routes, misses int, need []int32) {
 	c := s.cache
-	decode := rows <= decodeVisitRows
-	pos := s.recency.observe(need, decode)
-	c.statsMu.Lock()
-	defer c.statsMu.Unlock()
-	lc := &c.layerStats[s.layer]
+	lc := &c.fwdLayerStats[s.layer]
 	lc.Routes += uint64(routes)
 	lc.Misses += uint64(misses)
 	lc.Hits += uint64(routes - misses)
+	if c.cfg.LayerStatsPath == "" && !c.cfg.Rebalance.On {
+		return
+	}
+	decode := rows <= decodeVisitRows
+	pos := s.recency.observe(need, decode)
 	if !decode {
 		return
 	}
 	lc.DecodeVisits++
 	lc.Needs += uint64(len(need))
+	if len(lc.Reuse) == 0 {
+		lc.Reuse = make([]uint64, c.experts)
+	}
 	for _, d := range pos {
 		if d < 0 {
 			lc.Cold++

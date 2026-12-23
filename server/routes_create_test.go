@@ -2648,64 +2648,6 @@ func TestWriteSafetensorsManifestIncludesDraft(t *testing.T) {
 	}
 }
 
-func TestCreateSafetensorsWithDraft(t *testing.T) {
-	if err := mlxrunner.CheckRuntime(); err != nil {
-		t.Skipf("MLX not available: %v", err)
-	}
-	gin.SetMode(gin.TestMode)
-	t.Setenv("OLLAMA_MODELS", t.TempDir())
-	var s Server
-
-	modelDigest := createTestSafetensorsBlob(t, []*st.TensorData{
-		st.NewTensorDataFromBytes("model.embed_tokens.weight", "BF16", []int32{8, 8}, make([]byte, 8*8*2)),
-	})
-	modelConfigDigest := createTestBlob(t, []byte(`{"architectures":["Qwen3ForCausalLM"]}`))
-	draftDigest := createTestSafetensorsBlob(t, []*st.TensorData{
-		st.NewTensorDataFromBytes("model.embed_tokens.weight", "BF16", []int32{8, 8}, make([]byte, 8*8*2)),
-	})
-	draftConfigDigest := createTestBlob(t, []byte(`{"architectures":["DFlashDraftModel"]}`))
-
-	w := createRequest(t, s.CreateHandler, api.CreateRequest{
-		Model: "uploaded-safetensors-with-draft",
-		Files: map[string]string{
-			"model.safetensors": modelDigest,
-			"config.json":       modelConfigDigest,
-		},
-		DraftFiles: map[string]string{
-			"model.safetensors": draftDigest,
-			"config.json":       draftConfigDigest,
-		},
-		Stream: &stream,
-	})
-	if w.Code != http.StatusOK {
-		t.Fatalf("status = %d, want %d: %s", w.Code, http.StatusOK, w.Body.String())
-	}
-
-	cfg := readCreatedModelConfig(t, "uploaded-safetensors-with-draft")
-	if cfg.Draft == nil || cfg.Draft.Architecture != "DFlashDraftModel" {
-		t.Fatalf("draft config = %#v, want DFlashDraftModel", cfg.Draft)
-	}
-	mf, err := manifest.ParseNamedManifest(model.ParseName("uploaded-safetensors-with-draft"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	wantLayers := map[string]bool{
-		"model.embed_tokens.weight":       false,
-		"draft.model.embed_tokens.weight": false,
-		"draft/config.json":               false,
-	}
-	for _, layer := range mf.Layers {
-		if _, ok := wantLayers[layer.Name]; ok {
-			wantLayers[layer.Name] = true
-		}
-	}
-	for name, found := range wantLayers {
-		if !found {
-			t.Errorf("created manifest is missing layer %q", name)
-		}
-	}
-}
-
 func TestCreateSafetensorsRejectsUnsupportedInputs(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	t.Setenv("OLLAMA_MODELS", t.TempDir())

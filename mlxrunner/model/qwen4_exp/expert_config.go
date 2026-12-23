@@ -2,6 +2,7 @@ package qwen4_exp
 
 import (
 	"fmt"
+	"log/slog"
 	"math"
 	"os"
 	"strconv"
@@ -14,8 +15,9 @@ import (
 const (
 	envExpertMode      = "OLLAMA_QWEN4_EXPERT_MODE"
 	envExpertBudget    = "OLLAMA_QWEN4_EXPERT_BUDGET_MB"
-	envExpertTau       = "OLLAMA_QWEN4_EXPERT_TAU"
-	envThresholdRenorm = "OLLAMA_QWEN4_THRESHOLD_RENORM"
+	envExpertTau           = "OLLAMA_QWEN4_EXPERT_TAU"
+	envExactBoundaryLayers = "OLLAMA_QWEN4_EXACT_BOUNDARY_LAYERS"
+	envThresholdRenorm     = "OLLAMA_QWEN4_THRESHOLD_RENORM"
 	envExpertReaders   = "OLLAMA_QWEN4_EXPERT_READERS"
 	envReadChunkKB     = "OLLAMA_QWEN4_READ_CHUNK_KB"
 	envMLXCacheMB      = "OLLAMA_QWEN4_MLX_CACHE_MB"
@@ -23,8 +25,9 @@ const (
 	envOverlap         = "OLLAMA_QWEN4_OVERLAP"
 	envSkipDropped     = "OLLAMA_QWEN4_SKIP_DROPPED"
 
-	defaultExpertBudget = "auto:2000-5000"
-	defaultExpertTau    = 0.08
+	defaultExpertBudget         = "auto:2000-5000"
+	defaultExpertTau            = 0.08
+	defaultExactBoundaryLayers  = 2
 	// defaultMLXCacheMB caps MLX's buffer cache while the expert cache runs:
 	// every slot fill allocates host-to-GPU buffers, and without a cap the
 	// allocator keeps the freed ones (inkling2 saw critical memory pressure).
@@ -78,6 +81,10 @@ type expertCacheConfig struct {
 	// its renormalized top-k weight is >= Tau (Tau 0 reads every one, the
 	// exact routing; Tau >= 1 reads none).
 	Tau float64
+	// ExactBoundaryLayers protects the first N and last N layers (e.g. N=2 ->
+	// L0, L1, L38, L39) from threshold expert dropping so boundary layers run
+	// exact top-k routing with zero extra RAM cost.
+	ExactBoundaryLayers int
 	// Renorm scales a token's kept weights back to its full routing mass
 	// when routes were dropped (inkling2's THRESHOLD_RENORM; off by default).
 	Renorm bool
@@ -121,21 +128,63 @@ type expertCacheConfig struct {
 
 func defaultExpertCacheConfig() expertCacheConfig {
 	return expertCacheConfig{
-		Tau: defaultExpertTau, Readers: 16, ReadChunkKB: 256, MLXCacheMB: defaultMLXCacheMB,
+		Tau: defaultExpertTau, ExactBoundaryLayers: defaultExactBoundaryLayers, Readers: 16, ReadChunkKB: 256, MLXCacheMB: defaultMLXCacheMB,
 		DirectSlots: true, Overlap: true, SkipDropped: true,
 		Prefetch: defaultPrefetchConfig(), DraftRows: defaultDraftRowPolicy,
 	}
 }
 
-// loadExpertCacheConfig reads the cache settings. enabled is false in
+// loadResidentCacheSizing parses only the expert cache settings needed for
+// ResidentBytes (mode, MLX cache cap, and slot budget), avoiding disk I/O such
+// as reading OLLAMA_QWEN4_SLOT_PLAN.
+func loadResidentCacheSizing(getenv func(string) string) (budgetBytes int64, mlxCacheMB int, enabled bool, err error) {
+	mode, err := parseExpertMode(getenv(envExpertMode))
+	if err != nil {
+		return 0, 0, false, err
+	}
+	if mode == expertModeResident {
+		return 0, 0, false, nil
+	}
+	mlxCacheMB = defaultMLXCacheMB
+	if v := getenv(envMLXCacheMB); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 0 {
+			return 0, 0, false, fmt.Errorf("%s=%q: want megabytes >= 0", envMLXCacheMB, v)
+		}
+		mlxCacheMB = n
+	}
+	budget := getenv(envExpertBudget)
+	if budget == "" {
+		budget = defaultExpertBudget
+	}
+	budgetBytes, _, err = parseBudget(budget, int64(mlxCacheMB)<<20)
+	if err != nil {
+		return 0, 0, false, err
+	}
+	return budgetBytes, mlxCacheMB, true, nil
+}
+
+// loadExpertCacheConfig reads the cache settings strictly. enabled is false in
 // resident mode.
 func loadExpertCacheConfig() (cfg expertCacheConfig, enabled bool, err error) {
 	return loadExpertCacheConfigFrom(os.Getenv)
 }
 
+// loadExpertCacheConfigForLoad reads the cache settings for model load: if
+// OLLAMA_QWEN4_SLOT_PLAN points to an unreadable file (e.g. macOS TCC or iCloud
+// eviction), it logs a warning and falls back to uniform slots rather than
+// failing model load.
+func loadExpertCacheConfigForLoad() (cfg expertCacheConfig, enabled bool, err error) {
+	return loadExpertCacheConfigWithOptions(os.Getenv, true)
+}
+
 // loadExpertCacheConfigFrom reads the cache settings through getenv
 // (cmd/qwen4-kld validates its policies' settings without the process env).
 func loadExpertCacheConfigFrom(getenv func(string) string) (cfg expertCacheConfig, enabled bool, err error) {
+	return loadExpertCacheConfigWithOptions(getenv, false)
+}
+
+func loadExpertCacheConfigWithOptions(getenv func(string) string, fallbackSlotPlan bool) (cfg expertCacheConfig, enabled bool, err error) {
 	cfg = defaultExpertCacheConfig()
 	if cfg.Mode, err = parseExpertMode(getenv(envExpertMode)); err != nil {
 		return cfg, false, err
@@ -187,6 +236,7 @@ func loadExpertCacheConfigFrom(getenv func(string) string) (cfg expertCacheConfi
 	}{
 		{envExpertReaders, &cfg.Readers, 1},
 		{envReadChunkKB, &cfg.ReadChunkKB, 0},
+		{envExactBoundaryLayers, &cfg.ExactBoundaryLayers, 0},
 	} {
 		if v := getenv(setting.name); v != "" {
 			n, err := strconv.Atoi(v)
@@ -203,7 +253,12 @@ func loadExpertCacheConfigFrom(getenv func(string) string) (cfg expertCacheConfi
 		return cfg, false, err
 	}
 	if cfg.SlotPlan, err = parseSlotPlan(getenv(envSlotPlan), getenv); err != nil {
-		return cfg, false, err
+		if fallbackSlotPlan && isSlotPlanReadError(err) {
+			slog.Warn("Qwen slot plan unreadable; falling back to uniform slots", "plan", strings.TrimSpace(getenv(envSlotPlan)), "error", err)
+			cfg.SlotPlan = slotPlan{}
+		} else {
+			return cfg, false, err
+		}
 	}
 	if cfg.Rebalance, err = parseRebalance(getenv(envSlotRebalance)); err != nil {
 		return cfg, false, err

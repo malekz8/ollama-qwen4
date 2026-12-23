@@ -33,6 +33,9 @@ type draftRowPolicy struct {
 	// Tau: a draft row reads an expert that no earlier row reads only if its
 	// normalized weight is >= Tau (>= 1: never).
 	Tau float64
+	// TauStep: optional per-depth increment for deeper speculative rows:
+	// draft row r >= 1 uses min(1, Tau + (r-1)*TauStep). 0: constant Tau.
+	TauStep float64
 	// RoughMass: the mean extra dropped mass per visit above which a draft
 	// row is rough (0: any extra drop is rough).
 	RoughMass float64
@@ -42,9 +45,10 @@ type draftRowPolicy struct {
 }
 
 const (
-	envDraftTau   = "OLLAMA_QWEN4_DRAFT_TAU"
-	envDraftRough = "OLLAMA_QWEN4_DRAFT_ROUGH"
-	envDraftShare = "OLLAMA_QWEN4_DRAFT_SHARE"
+	envDraftTau     = "OLLAMA_QWEN4_DRAFT_TAU"
+	envDraftTauStep = "OLLAMA_QWEN4_DRAFT_TAU_STEP"
+	envDraftRough   = "OLLAMA_QWEN4_DRAFT_ROUGH"
+	envDraftShare   = "OLLAMA_QWEN4_DRAFT_SHARE"
 
 	defaultDraftTau   = 0.15
 	defaultDraftRough = 0.2
@@ -57,10 +61,20 @@ func (p draftRowPolicy) String() string {
 		return "off"
 	}
 	s := "tau:" + strconv.FormatFloat(p.Tau, 'g', -1, 64) + ":rough:" + strconv.FormatFloat(p.RoughMass, 'g', -1, 64)
+	if p.TauStep > 0 {
+		s += ":step:" + strconv.FormatFloat(p.TauStep, 'g', -1, 64)
+	}
 	if p.Share > 0 {
 		s += ":share:" + strconv.FormatFloat(p.Share, 'g', -1, 64)
 	}
 	return s
+}
+
+func (p draftRowPolicy) forRow(row int) draftRowPolicy {
+	if p.TauStep > 0 && row > 1 {
+		p.Tau = min(1.0, p.Tau+float64(row-1)*p.TauStep)
+	}
+	return p
 }
 
 // parseDraftRowPolicy reads tau ("off", "" for the default, or a number
@@ -97,7 +111,18 @@ func parseDraftRowPolicy(tau, rough, share string) (draftRowPolicy, error) {
 }
 
 func draftRowPolicyFrom(getenv func(string) string) (draftRowPolicy, error) {
-	return parseDraftRowPolicy(getenv(envDraftTau), getenv(envDraftRough), getenv(envDraftShare))
+	p, err := parseDraftRowPolicy(getenv(envDraftTau), getenv(envDraftRough), getenv(envDraftShare))
+	if err != nil || !p.On {
+		return p, err
+	}
+	if step := strings.TrimSpace(getenv(envDraftTauStep)); step != "" && !strings.EqualFold(step, "off") {
+		v, err := strconv.ParseFloat(step, 64)
+		if err != nil || math.IsNaN(v) || v < 0 || v > 1 {
+			return p, fmt.Errorf("%s=%q: want off or a number in [0, 1]", envDraftTauStep, step)
+		}
+		p.TauStep = v
+	}
+	return p, nil
 }
 
 // verifyState is one verify forward's per-row bookkeeping.
@@ -169,7 +194,7 @@ func (c *expertCache) fetchTau(row int) float64 {
 	}
 	tau := c.cfg.Tau
 	if row > 0 && c.verify.on {
-		tau = max(tau, c.cfg.DraftRows.Tau)
+		tau = max(tau, c.cfg.DraftRows.forRow(row).Tau)
 	}
 	return tau
 }

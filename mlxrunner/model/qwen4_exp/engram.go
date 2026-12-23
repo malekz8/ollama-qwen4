@@ -1,6 +1,7 @@
 package qwen4_exp
 
 import (
+	"encoding/binary"
 	"fmt"
 	"math"
 
@@ -26,6 +27,25 @@ type PLE struct {
 	EmbeddingShards  []nn.EmbeddingLayer
 	ShardRows        int
 	hostEmbedding    *hostPLETable
+
+	// Host-cached hash constants for zero-GPU-sync CPU n-gram hashing.
+	hostMultipliers []int64
+	hostHeadOffsets []int64
+	hostHeadVocabs  []int64
+}
+
+func arrayInt64s(a *mlx.Array) []int64 {
+	arr := a.AsType(mlx.DTypeInt64)
+	mlx.Eval(arr)
+	raw := arr.HostView()
+	if raw == nil || len(raw) != arr.Size()*8 {
+		return nil
+	}
+	out := make([]int64, arr.Size())
+	for i := range out {
+		out[i] = int64(binary.LittleEndian.Uint64(raw[i*8 : (i+1)*8]))
+	}
+	return out
 }
 
 func (m *Model) loadPLE(linears model.LinearFactory, tensors map[string]*mlx.Array, prefix string) (*PLE, error) {
@@ -85,6 +105,9 @@ func (m *Model) loadPLE(linears model.LinearFactory, tensors map[string]*mlx.Arr
 		}
 		p.hostEmbedding = table
 		p.ShardRows = table.rows
+		p.hostMultipliers = arrayInt64s(p.LayerMultipliers)
+		p.hostHeadOffsets = arrayInt64s(p.HeadOffsets)
+		p.hostHeadVocabs = arrayInt64s(p.HeadVocabSizes)
 		return p, nil
 	}
 
@@ -174,6 +197,60 @@ func (p *PLE) lookup(globalIDs *mlx.Array) *mlx.Array {
 	return result
 }
 
+// hashesCPU computes the exact same n-gram hash table row IDs as hashes() on
+// CPU, eliminating ~40 MLX graph ops and a full GPU sync at Layer 1 when
+// hostEmbedding is active.
+func (p *PLE) hashesCPU(inputIDs []int32, history []int64, B, L int, cfg *Config) []int32 {
+	width := int(cfg.NGramSize - 1)
+	heads := int((cfg.NGramSize - 1) * cfg.HeadsPerNGram)
+	eos := cfg.EOSTokenID
+	out := make([]int32, B*L*heads)
+	shifts := make([]int64, cfg.NGramSize)
+	for r := range B {
+		histRow := history[r*width : (r+1)*width]
+		tokRow := inputIDs[r*L : (r+1)*L]
+		getJoined := func(idx int) int64 {
+			if idx < width {
+				return histRow[idx]
+			}
+			return int64(tokRow[idx-width])
+		}
+		for pos := range L {
+			hitEOS := false
+			for k := range int(cfg.NGramSize) {
+				v := getJoined(width - k + pos)
+				if k > 0 {
+					if v == eos {
+						hitEOS = true
+					}
+					if hitEOS {
+						v = eos
+					}
+				}
+				shifts[k] = v
+			}
+			base := (r*L + pos) * heads
+			head := 0
+			for ngram := int32(2); ngram <= cfg.NGramSize; ngram++ {
+				mix := shifts[0] * p.hostMultipliers[0]
+				for k := int32(1); k < ngram; k++ {
+					mix ^= shifts[k] * p.hostMultipliers[k]
+				}
+				for range cfg.HeadsPerNGram {
+					mod := p.hostHeadVocabs[head]
+					rem := mix % mod
+					if rem < 0 {
+						rem += mod
+					}
+					out[base+head] = int32(rem + p.hostHeadOffsets[head])
+					head++
+				}
+			}
+		}
+	}
+	return out
+}
+
 // Forward implements the published Engram dataflow against the checkpoint's
 // fused four-stream projections and split embedding table.
 func (p *PLE) Forward(hidden *mlx.Array, b *batch.Batch, tokens engramState, cfg *Config) *mlx.Array {
@@ -181,8 +258,21 @@ func (p *PLE) Forward(hidden *mlx.Array, b *batch.Batch, tokens engramState, cfg
 	B, L := int32(dims[0]), int32(dims[1])
 	streams := mlx.Reshape(hidden, B, L, cfg.HCCount, cfg.HiddenSize)
 
-	hashes, inputIDs := p.hashes(b, tokens.get(b), cfg)
-	embeddings := p.lookup(hashes)
+	var embeddings, inputIDs *mlx.Array
+	if p.hostEmbedding != nil && len(p.hostMultipliers) >= int(cfg.NGramSize) && len(p.hostHeadOffsets) > 0 && len(p.hostHeadVocabs) > 0 {
+		if histCPU := tokens.getCPU(b); len(histCPU) == int(B)*int(cfg.NGramSize-1) {
+			inIDs := b.InputIDs.AsType(mlx.DTypeInt32).Ints()
+			heads := int((cfg.NGramSize - 1) * cfg.HeadsPerNGram)
+			hashIDs := p.hashesCPU(inIDs, histCPU, int(B), int(L), cfg)
+			embeddings = p.hostEmbedding.lookupIDs(hashIDs, []int{int(B), int(L), heads})
+			inputIDs = b.InputIDs.AsType(mlx.DTypeInt64)
+		}
+	}
+	if embeddings == nil {
+		var hashes *mlx.Array
+		hashes, inputIDs = p.hashes(b, tokens.get(b), cfg)
+		embeddings = p.lookup(hashes)
+	}
 	embeddings = mlx.Reshape(embeddings, B, L, cfg.HiddenSize)
 
 	key := mlx.Reshape(p.KeyProj.Forward(embeddings), B, L, cfg.HCCount, cfg.HiddenSize)

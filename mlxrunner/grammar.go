@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sync"
+	"time"
 	"unicode/utf8"
 
 	"github.com/ollama/ollama/api"
@@ -50,6 +51,21 @@ type grammarEngine struct {
 }
 
 func newGrammarEngine(logitsWidth int, tokenizer *tokenizer.Tokenizer) *grammarEngine {
+	e := buildGrammarEngine(logitsWidth, tokenizer)
+	if e == nil {
+		return nil
+	}
+	e.initMask(logitsWidth)
+	return e
+}
+
+// buildGrammarEngine decodes the vocabulary pieces and builds the xgrammar
+// compiler, without the device mask table: initMask stays on the loading
+// thread, so a load can run this on a side goroutine while tensors and the
+// expert cache stream in (see Runner.launchGrammar). The pieces decode is
+// the long pole at Qwen-scale vocabularies, so it runs in parallel chunks;
+// Tokenizer.Decode reads only immutable post-load state.
+func buildGrammarEngine(logitsWidth int, tokenizer *tokenizer.Tokenizer) *grammarEngine {
 	if tokenizer == nil {
 		return nil
 	}
@@ -62,10 +78,23 @@ func newGrammarEngine(logitsWidth int, tokenizer *tokenizer.Tokenizer) *grammarE
 		slog.Warn("Structured output is unavailable", "error", err)
 		return nil
 	}
+	started := time.Now()
 	pieces := make([]string, logitsWidth)
-	for id := range logitsWidth {
-		pieces[id] = tokenizer.Decode([]int32{int32(id)})
+	const workers = 8
+	chunk := (logitsWidth + workers - 1) / workers
+	var wg sync.WaitGroup
+	for lo := 0; lo < logitsWidth; lo += chunk {
+		hi := min(lo+chunk, logitsWidth)
+		wg.Add(1)
+		go func(lo, hi int) {
+			defer wg.Done()
+			for id := lo; id < hi; id++ {
+				pieces[id] = tokenizer.Decode([]int32{int32(id)})
+			}
+		}(lo, hi)
 	}
+	wg.Wait()
+	piecesMS := time.Since(started).Milliseconds()
 	stops := slices.DeleteFunc(slices.Clone(tokenizer.EOSTokens()), func(id int32) bool {
 		return id < 0 || int(id) >= logitsWidth
 	})
@@ -74,10 +103,8 @@ func newGrammarEngine(logitsWidth int, tokenizer *tokenizer.Tokenizer) *grammarE
 		slog.Warn("Structured output is unavailable", "error", err)
 		return nil
 	}
-	e := &grammarEngine{compiler: compiler}
-	e.initMask(logitsWidth)
-	slog.Info("Structured output initialized", "library", "xgrammar", "version", compiler.Version(), "vocab_size", logitsWidth, "path", compiler.Path())
-	return e
+	slog.Info("Structured output initialized", "library", "xgrammar", "version", compiler.Version(), "vocab_size", logitsWidth, "path", compiler.Path(), "pieces_ms", piecesMS, "compiler_ms", time.Since(started).Milliseconds()-piecesMS)
+	return &grammarEngine{compiler: compiler}
 }
 
 // The grammar vocabulary is always the logits width. A tokenizer longer
@@ -122,7 +149,10 @@ func (e *grammarEngine) close() {
 		e.compiler.Close()
 		e.compiler = nil
 	}
-	e.scope.Close()
+	if e.scope != nil {
+		e.scope.Close()
+		e.scope = nil
+	}
 	e.maskTable, e.byteShifts = nil, nil
 }
 

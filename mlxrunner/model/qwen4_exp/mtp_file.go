@@ -98,10 +98,20 @@ func replaceMTPTensors(tensors map[string]*mlx.Array, tensorQuant map[string]*mo
 	return nil
 }
 
+// mtpFilePathFromEnv returns the replacement MTP safetensors path, or "" when
+// unset or "off".
+func mtpFilePathFromEnv() string {
+	path := strings.TrimSpace(os.Getenv(envMTPFile))
+	if path == "" || strings.EqualFold(path, "off") {
+		return ""
+	}
+	return path
+}
+
 // mtpTensorsFromEnv applies OLLAMA_QWEN4_MTP_FILE. It reports whether the
 // head was replaced, so the caller can rebuild its linear factory.
 func (m *Model) mtpTensorsFromEnv(tensors map[string]*mlx.Array) (bool, error) {
-	path := strings.TrimSpace(os.Getenv(envMTPFile))
+	path := mtpFilePathFromEnv()
 	if path == "" {
 		return false, nil
 	}

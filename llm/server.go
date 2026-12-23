@@ -296,4 +296,7 @@ type CompletionResponse struct {
 
 	// Logprobs contains log probability information if requested
 	Logprobs []Logprob `json:"logprobs,omitempty"`
+
+	// AppliedAdapter is the runtime LoRA adapter applied by the runner ("none" when none).
+	AppliedAdapter string `json:"-"`
 }

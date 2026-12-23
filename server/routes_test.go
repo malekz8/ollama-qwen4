@@ -259,29 +259,6 @@ func TestLoadedModelLookupDoesNotWaitForUnrelatedRunner(t *testing.T) {
 	}
 }
 
-func TestInkling2ChatMapsDeveloperInstructions(t *testing.T) {
-	m := &Model{System: "model default"}
-	m.Config.Renderer = "inkling2"
-	request := []api.Message{
-		{Role: "developer", Content: "follow the tool instructions"},
-		{Role: "user", Content: "find the weather"},
-		{Role: "developer", Content: "return a tool call"},
-	}
-	want := slices.Clone(request)
-	want[0].Role = "system"
-	want[2].Role = "system"
-	if got := chatMessagesForRequest(m, request); !reflect.DeepEqual(got, want) {
-		t.Fatalf("messages = %+v, want %+v", got, want)
-	}
-	if request[0].Role != "developer" || request[2].Role != "developer" {
-		t.Fatal("request messages were modified")
-	}
-	m.Config.Renderer = "flint"
-	if got := chatMessagesForRequest(m, request); len(got) != 4 || got[1].Role != "developer" || got[3].Role != "developer" {
-		t.Fatalf("explicit developer roles were changed for another renderer: %+v", got)
-	}
-}
-
 func TestChatMessagesForRequestIsolation(t *testing.T) {
 	defaults := make([]api.Message, 1, 4)
 	defaults[0] = api.Message{Role: "assistant", Content: "<think>saved reasoning</think>saved reply"}

@@ -17,12 +17,12 @@ import (
 // expert_budget_auto.go.)
 const (
 	defaultAutoBudgetMinMB = 2000
-	defaultAutoBudgetMaxMB = 5600
+	defaultAutoBudgetMaxMB = 5000
 	// Base resident non-expert weights + KV/scratch with full RAM embeddings
 	// (~3.0 GB non-expert + ~0.96 GB 8-bit MTP + ~0.54 GB KV/work = 4.5 GB).
 	// autoFixedBytes() subtracts SSD embedding savings (~540 MB) and smaller
 	// external MTP files (e.g. Q5_K saves ~320 MB) so auto-budgeting uses the
-	// real footprint and allocates ~4.8-5.2 GB of experts when Chrome is closed.
+	// real footprint and allocates ~4.8-5.0 GB of experts when Chrome is closed.
 	autoBudgetFixedBytes  = 4_500_000_000
 	autoBudgetMarginBytes = 3_500_000_000
 )
@@ -32,7 +32,7 @@ func autoFixedBytes() int64 {
 	if ssd, err := embedFromSSD(); err == nil && ssd {
 		fixed -= 540_000_000
 	}
-	if p := strings.TrimSpace(os.Getenv(envMTPFile)); p != "" && !strings.EqualFold(p, "off") {
+	if p := mtpFilePathFromEnv(); p != "" {
 		if info, err := os.Stat(p); err == nil && info.Size() < 960_000_000 {
 			fixed -= 960_000_000 - info.Size()
 		}
@@ -78,29 +78,6 @@ var (
 	vmPageSize = regexp.MustCompile(`page size of (\d+) bytes`)
 	vmLine     = regexp.MustCompile(`(?m)^(.+?):\s+(\d+)\.?$`)
 )
-
-// usedFromVMStat returns the bytes of wired, anonymous and compressor pages.
-func usedFromVMStat(out string) (int64, error) {
-	m := vmPageSize.FindStringSubmatch(out)
-	if m == nil {
-		return 0, fmt.Errorf("vm_stat: no page size")
-	}
-	page, _ := strconv.ParseInt(m[1], 10, 64)
-	pages := map[string]int64{}
-	for _, l := range vmLine.FindAllStringSubmatch(out, -1) {
-		n, _ := strconv.ParseInt(l[2], 10, 64)
-		pages[l[1]] = n
-	}
-	var used int64
-	for _, key := range []string{"Pages wired down", "Anonymous pages", "Pages occupied by compressor"} {
-		n, ok := pages[key]
-		if !ok {
-			return 0, fmt.Errorf("vm_stat: no %q", key)
-		}
-		used += n * page
-	}
-	return used, nil
-}
 
 // wiredFromVMStat returns wired bytes from vm_stat output.
 func wiredFromVMStat(out string) (int64, error) {

@@ -8,11 +8,15 @@ import (
 )
 
 type specStats struct {
-	iterations int
-	drafted    int
-	accepted   int
-	roughCaps  int // rounds cut short at a rough verify row (approximate verify path)
-	maxDraft   int
+	iterations  int
+	drafted     int
+	accepted    int
+	roughCaps   int // rounds cut short at a rough verify row (approximate verify path)
+	maxDraft    int
+	kktKLSum    float64
+	kktKLTokens int
+	kktMuCur    float64
+	kktKLEMA    float64
 	// chosen is the draft depth picked each round, in order; split into time
 	// buckets it distinguishes a ramp that holds from one that thrashes shallow.
 	chosen []int
@@ -60,7 +64,11 @@ func (s *speculationSession) logStats() {
 		avgDraft = float64(s.stats.drafted) / float64(s.stats.iterations)
 		avgAccepted = float64(s.stats.accepted) / float64(s.stats.iterations)
 	}
-	slog.Info("speculative decode stats", "iterations", s.stats.iterations, "drafted", s.stats.drafted, "accepted", s.stats.accepted, "acceptance", fmt.Sprintf("%.2f", acceptance), "avg_draft", fmt.Sprintf("%.2f", avgDraft), "max_draft", s.stats.maxDraft, "avg_accepted", fmt.Sprintf("%.2f", avgAccepted), "rough_caps", s.stats.roughCaps, "depth_over_time", s.stats.depthOverTime())
+	specKLD := 0.0
+	if s.stats.kktKLTokens > 0 {
+		specKLD = s.stats.kktKLSum / float64(s.stats.kktKLTokens)
+	}
+	slog.Info("speculative decode stats", "iterations", s.stats.iterations, "drafted", s.stats.drafted, "accepted", s.stats.accepted, "acceptance", fmt.Sprintf("%.2f", acceptance), "avg_draft", fmt.Sprintf("%.2f", avgDraft), "max_draft", s.stats.maxDraft, "avg_accepted", fmt.Sprintf("%.2f", avgAccepted), "rough_caps", s.stats.roughCaps, "spec_kld", fmt.Sprintf("%.5f", specKLD), "depth_over_time", s.stats.depthOverTime())
 
 	if s.fixedDepth || !slog.Default().Enabled(context.TODO(), slog.LevelDebug) {
 		return

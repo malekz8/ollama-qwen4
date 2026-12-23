@@ -87,7 +87,7 @@ func (s *Server) InklingExpertsHandler(c *gin.Context) {
 		c.JSON(http.StatusOK, resp)
 		return
 	}
-	resp := api.InklingExpertsResponse{Note: "no loaded Inkling model with the SSD expert cache"}
+	resp := api.InklingExpertsResponse{Note: "no loaded Qwen 4 model with the SSD expert cache"}
 	if len(notes) != 0 {
 		resp.Note = strings.Join(notes, "; ")
 	}

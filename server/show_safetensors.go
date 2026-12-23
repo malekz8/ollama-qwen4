@@ -17,8 +17,6 @@ import (
 	"github.com/ollama/ollama/types/model"
 )
 
-const inkling2ModelType = "inkling2_loop"
-
 func canonicalQuantType(quantType string) string {
 	return strings.ToLower(strings.TrimSpace(quantType))
 }
@@ -184,10 +182,6 @@ func getParameterCountFromManifest(mf *manifest.Manifest, modelType string) (int
 
 	var total int64
 	for _, tensor := range tensors {
-		// Inkling packages its separate DSpark draft in the same manifest.
-		if modelType == inkling2ModelType && strings.HasPrefix(tensor.Name, "draft.") {
-			continue
-		}
 		if len(tensor.Shape) == 0 {
 			continue
 		}
@@ -273,8 +267,7 @@ func getTensorInfoFromManifest(mf *manifest.Manifest, modelType string) ([]api.T
 				tensorName = info.Name
 			}
 
-			// Inkling's dense tensors retain their own dtype in a quantized blob.
-			if info.QuantType != "" && (modelType != inkling2ModelType || info.Dtype == "U32") {
+			if info.QuantType != "" {
 				quantType := canonicalQuantType(info.QuantType)
 
 				shape := make([]uint64, len(info.Shape))
@@ -438,11 +431,7 @@ func parseSafetensorsAllHeaders(r io.Reader, modelType string) ([]safetensorsTen
 	// Collect all main tensor entries (sorted for deterministic output)
 	var mainNames []string
 	for name := range header {
-		if modelType == inkling2ModelType {
-			if isInkling2CompanionTensor(name, headerKeys) {
-				continue
-			}
-		} else if isSafetensorsCompanionTensor(name) {
+		if isSafetensorsCompanionTensor(name) {
 			continue
 		}
 		mainNames = append(mainNames, name)
@@ -481,17 +470,6 @@ func isSafetensorsCompanionTensor(name string) bool {
 		strings.HasSuffix(name, ".scale") ||
 		strings.HasSuffix(name, ".bias") ||
 		strings.HasSuffix(name, ".global_scale")
-}
-
-func isInkling2CompanionTensor(name string, keys map[string]bool) bool {
-	// Inkling has learned biases and clipping scales. A quantization companion
-	// shares the header with its parent weight.
-	if isSafetensorsCompanionTensor(name) {
-		dot := strings.LastIndexByte(name, '.')
-		return dot < 0 || keys[name[:dot]]
-	}
-	return strings.HasSuffix(name, "_weight_scale") && keys[strings.TrimSuffix(name, "_scale")] ||
-		strings.HasSuffix(name, "_weight_amax") || strings.HasSuffix(name, "_weight_outer_scale_denominator")
 }
 
 // inferQuantType infers the quantization type for a tensor from its shape and scale shape.

@@ -13,6 +13,7 @@ import (
 // forward boundaries, so this state follows the model cache lifecycle.
 type engramCache struct {
 	history     *mlx.Array
+	historyCPU  []int64 // CPU mirror of history [B*width] to avoid GPU sync in host PLE hashing
 	convHistory *mlx.Array
 	scope       *mlx.Scope
 	offset      int
@@ -27,6 +28,7 @@ type engramCache struct {
 
 type engramSnapshot struct {
 	history     *mlx.Array
+	historyCPU  []int64
 	convHistory *mlx.Array
 	scope       *mlx.Scope
 	offset      int
@@ -57,9 +59,32 @@ func (c *engramCache) get(b *batch.Batch) *mlx.Array {
 		for i := range values {
 			values[i] = c.eosID
 		}
+		c.historyCPU = append([]int64(nil), values...)
 		c.setHistory(mlx.FromValues(values, batchSize, c.width))
 	}
 	return c.history
+}
+
+func (c *engramCache) getCPU(b *batch.Batch) []int64 {
+	if c.historyCPU == nil {
+		c.get(b)
+	}
+	return c.historyCPU
+}
+
+func tailAfterCPU(history []int64, ids []int32, count, width int) []int64 {
+	total := len(history) + count
+	out := make([]int64, width)
+	start := total - width
+	for i := range width {
+		pos := start + i
+		if pos < len(history) {
+			out[i] = history[pos]
+		} else {
+			out[i] = int64(ids[pos-len(history)])
+		}
+	}
+	return out
 }
 
 func (c *engramCache) getConvHistory(b *batch.Batch, dtype mlx.DType) *mlx.Array {
@@ -98,6 +123,8 @@ func (c *engramCache) put(b *batch.Batch, inputIDs, convInput *mlx.Array) {
 		panic("Engram cache requires a single sequence")
 	}
 	history := c.get(b)
+	historyCPU := c.getCPU(b)
+	inIDsCPU := b.InputIDs.AsType(mlx.DTypeInt32).Ints()
 	convHistory := c.getConvHistory(b, convInput.DType())
 	length := int(b.SeqQueryLens[0])
 	start, end := c.offset, c.offset+length
@@ -107,10 +134,12 @@ func (c *engramCache) put(b *batch.Batch, inputIDs, convInput *mlx.Array) {
 		}
 		c.captured[i] = newEngramSnapshot(
 			tailAfter(history, inputIDs, boundary-start, c.width),
+			tailAfterCPU(historyCPU, inIDsCPU, boundary-start, c.width),
 			tailAfter(convHistory, convInput, boundary-start, c.convTail),
 			boundary,
 		)
 	}
+	c.historyCPU = tailAfterCPU(historyCPU, inIDsCPU, length, c.width)
 	c.setHistory(tailAfter(history, inputIDs, length, c.width))
 	c.setConvHistory(tailAfter(convHistory, convInput, length, c.convTail))
 	c.offset = end
@@ -130,6 +159,7 @@ func (c *engramCache) State() []*mlx.Array {
 func (c *engramCache) Free() {
 	c.scope.Close()
 	c.history = nil
+	c.historyCPU = nil
 	c.convHistory = nil
 	c.offset = 0
 	c.scheduled = nil
@@ -151,7 +181,7 @@ func (c *engramCache) PrepareSnapshots(offsets []int) {
 	c.captured = make([]cache.Snapshot, len(offsets))
 	for i, offset := range offsets {
 		if offset == c.offset && c.history != nil && c.convHistory != nil {
-			c.captured[i] = newEngramSnapshot(c.history, c.convHistory, c.offset)
+			c.captured[i] = newEngramSnapshot(c.history, c.historyCPU, c.convHistory, c.offset)
 		}
 	}
 }
@@ -167,7 +197,7 @@ func (c *engramCache) Snapshot(int) cache.Snapshot {
 	if c.history == nil || c.convHistory == nil {
 		return nil
 	}
-	return newEngramSnapshot(c.history, c.convHistory, c.offset)
+	return newEngramSnapshot(c.history, c.historyCPU, c.convHistory, c.offset)
 }
 
 func (c *engramCache) Restore(snapshot cache.Snapshot, target int) bool {
@@ -182,6 +212,11 @@ func (c *engramCache) Restore(snapshot cache.Snapshot, target int) bool {
 		c.setHistory(value.history)
 		c.setConvHistory(value.convHistory)
 	})
+	if value.historyCPU != nil {
+		c.historyCPU = append([]int64(nil), value.historyCPU...)
+	} else {
+		c.historyCPU = nil
+	}
 	c.offset = target
 	return true
 }
@@ -197,8 +232,14 @@ func (c *engramCache) Split(snapshot cache.Snapshot, _ int) (cache.Snapshot, cac
 	return nil, snapshot
 }
 
-func newEngramSnapshot(history, convHistory *mlx.Array, offset int) *engramSnapshot {
-	snapshot := &engramSnapshot{history: history.Clone(), convHistory: convHistory.Clone(), scope: mlx.NewScope(), offset: offset}
+func newEngramSnapshot(history *mlx.Array, historyCPU []int64, convHistory *mlx.Array, offset int) *engramSnapshot {
+	snapshot := &engramSnapshot{
+		history:     history.Clone(),
+		historyCPU:  append([]int64(nil), historyCPU...),
+		convHistory: convHistory.Clone(),
+		scope:       mlx.NewScope(),
+		offset:      offset,
+	}
 	snapshot.scope.Attach(snapshot.history, snapshot.convHistory)
 	mlx.AsyncEval(snapshot.history, snapshot.convHistory)
 	return snapshot
@@ -212,6 +253,7 @@ func (s *engramSnapshot) Close()                       { s.scope.Close() }
 // several independent owners during a shared decode.
 type engramState interface {
 	get(*batch.Batch) *mlx.Array
+	getCPU(*batch.Batch) []int64
 	getConvHistory(*batch.Batch, mlx.DType) *mlx.Array
 	put(*batch.Batch, *mlx.Array, *mlx.Array)
 }
@@ -244,6 +286,14 @@ func (c *engramBatch) get(b *batch.Batch) *mlx.Array {
 		histories[i] = row.get(b.Row(i))
 	}
 	return mlx.Concatenate(histories, 0)
+}
+
+func (c *engramBatch) getCPU(b *batch.Batch) []int64 {
+	var out []int64
+	for i, row := range c.rows {
+		out = append(out, row.getCPU(b.Row(i))...)
+	}
+	return out
 }
 
 func (c *engramBatch) getConvHistory(b *batch.Batch, dtype mlx.DType) *mlx.Array {

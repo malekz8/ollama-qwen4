@@ -6,9 +6,11 @@ import (
 	"github.com/ollama/ollama/mlx"
 )
 
-func TestSupportsRippleArchitecture(t *testing.T) {
-	if !SupportsArchitecture("RicursiveForCausalLM") {
-		t.Fatal("missing model architecture")
+func TestSupportsQwen4Architecture(t *testing.T) {
+	for _, arch := range []string{"Qwen4MoeForConditionalGeneration", "Qwen4ExpForConditionalGeneration"} {
+		if !SupportsArchitecture(arch) {
+			t.Fatalf("missing model architecture %s", arch)
+		}
 	}
 }
 

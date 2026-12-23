@@ -19,8 +19,10 @@
 # (empty = the package default; the 2026-12-05 < 0.05-KLD setting is LENIENT 0.5, DRAFT_TAU 0.1, DRAFT_VOCAB on,
 # PREFETCH_N 8, EVICT lfu:0.95). QWEN4_MTP_FILE=<mtp.safetensors|off> (replacement MTP head, e.g. the Dec 7 update
 # converted by runs/qwen4/mtp1207/gguf_mtp_to_mlx.py) QWEN4_SLACK=<eps|off> (slack acceptance min(1,(1+eps)p/q));
-# the 2026-12-07 setting: Q5_K MTP file, QWEN4_LENIENT off, QWEN4_SLACK 0.3, QWEN4_BUDGET_MB 2864. A re-run keeps the
-# installed service's values for the options you do not pass.
+# the 2026-12-07 setting: Q5_K MTP file, QWEN4_LENIENT off, QWEN4_SLACK 0.3, QWEN4_BUDGET_MB 2864.
+# QWEN4_SLOT_PLAN=<plan.json|weights|uniform|off> QWEN4_READERS=<n> QWEN4_READ_CHUNK_KB=<kb> (uneven layer slot plan
+# and the NVMe read pool; the 2026-12-18 30 tok/s setting adds the fitted runs/qwen4/slot_plan_5200.json with a 5200 MB
+# budget, 16 readers and 256 KB chunks). A re-run keeps the installed service's values for the options you do not pass.
 set -euo pipefail
 repo="${0:A:h:h}"
 dest="$HOME/.local/ollama-inkling"
@@ -58,6 +60,12 @@ if [[ -n "$q4mtp" ]] && [[ ! -f "$q4mtp" || ! -f "$q4mtp.quant.json" ]]; then
   echo "QWEN4_MTP_FILE: missing $q4mtp or its .quant.json" >&2; exit 1
 fi
 q4lora="${QWEN4_LORA-$(installed OLLAMA_QWEN4_LORA)}"; [[ "$q4lora" == off ]] && q4lora=""   # name=PEFT dir, comma-separated
+q4plan="${QWEN4_SLOT_PLAN-$(installed OLLAMA_QWEN4_SLOT_PLAN)}"; [[ "$q4plan" == off ]] && q4plan=""
+q4readers="${QWEN4_READERS-$(installed OLLAMA_QWEN4_EXPERT_READERS)}"
+q4chunk="${QWEN4_READ_CHUNK_KB-$(installed OLLAMA_QWEN4_READ_CHUNK_KB)}"
+if [[ -n "$q4plan" && "$q4plan" != uniform && "$q4plan" != auto* && ! -f "$q4plan" ]]; then
+  echo "QWEN4_SLOT_PLAN: missing plan file $q4plan" >&2; exit 1
+fi
 lora="${LORA-$(installed OLLAMA_INKLING_LORA)}"   # name=path of a runtime LoRA GGUF (pi=~/models/.../pi-lora-F16.gguf), off = none
 [[ "$lora" == off ]] && lora=""
 
@@ -114,6 +122,9 @@ $([[ -n "$q4evict" ]] && echo "    <key>OLLAMA_QWEN4_EVICT</key><string>$q4evict
 $([[ -n "$q4mtp" ]] && echo "    <key>OLLAMA_QWEN4_MTP_FILE</key><string>$q4mtp</string>")
 $([[ -n "$q4slack" ]] && echo "    <key>OLLAMA_QWEN4_SPEC_SLACK</key><string>$q4slack</string>")
 $([[ -n "$q4lora" ]] && echo "    <key>OLLAMA_QWEN4_LORA</key><string>$q4lora</string>")
+$([[ -n "$q4plan" ]] && echo "    <key>OLLAMA_QWEN4_SLOT_PLAN</key><string>$q4plan</string>")
+$([[ -n "$q4readers" ]] && echo "    <key>OLLAMA_QWEN4_EXPERT_READERS</key><string>$q4readers</string>")
+$([[ -n "$q4chunk" ]] && echo "    <key>OLLAMA_QWEN4_READ_CHUNK_KB</key><string>$q4chunk</string>")
   </dict>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>

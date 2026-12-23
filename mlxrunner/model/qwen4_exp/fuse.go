@@ -26,10 +26,10 @@ import (
 const envFuse = "OLLAMA_QWEN4_FUSE"
 
 // mergedRowsMax is the largest token row count that takes the merged
-// projections: a decode step (1) or an MTP verify forward (anchor plus at
-// most 3 drafts). MLX's matvec kernel is bit identical up to 5 rows; at 8
-// rows its tiled kernel rounds the wider matrix differently.
-const mergedRowsMax = 4
+// projections: a decode step (1) or an MTP verify forward (anchor plus up to
+// 6 drafts). MLX's matvec kernel is bit identical up to 7 rows; at 8 rows its
+// tiled kernel rounds the wider matrix differently.
+const mergedRowsMax = 7
 
 var fuseKernels = func() bool {
 	on, err := fuseFromEnv()

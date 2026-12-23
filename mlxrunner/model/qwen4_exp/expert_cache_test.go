@@ -135,7 +135,7 @@ func maskedForward(f *expertFixture, m *Model, x *mlx.Array, keeps [][]bool, ren
 				left := mlx.Maximum(mlx.Sum(kept, -1, true), mlx.MulScalar(total, 1e-3))
 				kept = mlx.Mul(kept, mlx.Div(total, left))
 			}
-			return mlx.Add(x, moe.weightRoutes(x, down, kept, nil, cfg))
+			return mlx.Add(x, moe.weightRoutes(x, down, kept, nil, nil, cfg))
 		})
 	}
 	return x

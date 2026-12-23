@@ -131,6 +131,9 @@ type ChatCompletionRequest struct {
 	KeepAlive *api.Duration `json:"keep_alive,omitempty"`
 	// Ollama extension: a runtime adapter the model loaded (options.adapter).
 	Adapter string `json:"adapter,omitempty"`
+	// Ollama extensions: per-request repeat penalty and think-only bias toggle.
+	RepeatPenalty *float64 `json:"repeat_penalty,omitempty"`
+	ThinkBias     *bool    `json:"think_bias,omitempty"`
 }
 
 // Timings reports server-side inference performance metrics.
@@ -783,6 +786,12 @@ func FromChatRequest(r ChatCompletionRequest, thinking ...*model.Thinking) (*api
 
 	if r.Adapter != "" {
 		options["adapter"] = r.Adapter
+	}
+	if r.RepeatPenalty != nil {
+		options["repeat_penalty"] = *r.RepeatPenalty
+	}
+	if r.ThinkBias != nil {
+		options["think_bias"] = *r.ThinkBias
 	}
 
 	var format json.RawMessage

@@ -67,6 +67,8 @@ type InklingExpertsResponse struct {
 	Prefetch  string               `json:"prefetch"`
 	Plan      []InklingExpertVisit `json:"plan"`  // (layer, pass) of each visit index
 	Slots     []int                `json:"slots"` // expert slots per layer
+	SlotBytes int64                `json:"slot_bytes"`
+	SlotMB    float64              `json:"slot_mb"`
 
 	PrefillTokens uint64              `json:"prefill_tokens"`
 	Decode        InklingExpertTotals `json:"decode"`
@@ -151,4 +153,22 @@ type InklingExpertStats struct {
 	PrefetchServed    uint64  `json:"prefetch_served"`
 	PrefetchWasted    uint64  `json:"prefetch_wasted"`
 	PrefetchCancelled uint64  `json:"prefetch_cancelled"`
+}
+
+// Qwen4AdapterInfo describes a configured or loaded Qwen 4 runtime LoRA adapter.
+type Qwen4AdapterInfo struct {
+	Name    string  `json:"name"`
+	Path    string  `json:"path,omitempty"`
+	Rank    int     `json:"rank,omitempty"`
+	Alpha   float64 `json:"alpha,omitempty"`
+	Scale   float32 `json:"scale,omitempty"`
+	Modules int     `json:"modules,omitempty"`
+}
+
+// Qwen4AdaptersResponse is the reply of GET /api/qwen4/adapters.
+type Qwen4AdaptersResponse struct {
+	Model      string             `json:"model,omitempty"`
+	Configured []Qwen4AdapterInfo `json:"configured"`
+	Loaded     []Qwen4AdapterInfo `json:"loaded"`
+	Error      string             `json:"error,omitempty"`
 }

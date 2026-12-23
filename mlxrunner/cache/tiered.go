@@ -222,6 +222,10 @@ type TieredKVCache struct {
 	// pins, when set, is the sequence's pinned positions, shared with its
 	// other tiered caches.
 	pins *Pins
+
+	// hard, when set, tracks MTP-rejected generated tokens so hard blocks
+	// stay at >= 8-bit instead of demoting to 4-bit.
+	hard *HardBlocks
 }
 
 // TierStats counts demotion work since the cache was created.
@@ -241,6 +245,12 @@ func (c *TieredKVCache) SetPins(p *Pins) { c.pins = p }
 
 // Pins returns the attached pin set, nil if none.
 func (c *TieredKVCache) Pins() *Pins { return c.pins }
+
+// SetHardBlocks attaches the sequence's MTP-rejection tracker (nil: off).
+func (c *TieredKVCache) SetHardBlocks(h *HardBlocks) { c.hard = h }
+
+// HardBlocks returns the attached MTP-rejection tracker, nil if none.
+func (c *TieredKVCache) HardBlocks() *HardBlocks { return c.hard }
 
 // Config returns the cache's tier settings.
 func (c *TieredKVCache) Config() TierConfig { return c.cfg }
@@ -386,19 +396,30 @@ func (c *TieredKVCache) demote() {
 			}
 			end = pe
 		}
+		if bits < 8 && c.hard != nil {
+			keepQ8, he := c.hard.Run(p, end)
+			if keepQ8 {
+				return 8, he
+			}
+			end = he
+		}
 		return bits, end
 	}
-	// lowest is the smallest target in [lo, hi): the tier of its first
-	// unpinned position, as tiers rise with position.
+	// lowest is the smallest target in [lo, hi): scan runs because pinned
+	// (16-bit) and hard-block (8-bit) regions can sit ahead of lower-tier ones.
 	lowest := func(lo, hi int) int {
+		best := 16
 		for p := lo; p < hi; {
 			bits, end := target(p)
-			if bits < 16 {
-				return bits
+			if bits < best {
+				best = bits
+				if best <= c.cfg.FloorBits {
+					return best
+				}
 			}
 			p = end
 		}
-		return 16
+		return best
 	}
 
 	work := c.tailStart < q8Cut
@@ -611,6 +632,7 @@ type tieredSnapshot struct {
 	cache        *TieredKVCache // issuer while the tail is lazy
 
 	pins *pinCheckpoint
+	hard *hardCheckpoint
 
 	heads, headDim int
 	dtype          mlx.DType
@@ -630,6 +652,9 @@ func (c *TieredKVCache) lazySnapshot(o int) Snapshot {
 	}
 	if c.pins != nil {
 		s.pins = c.pins.checkpoint(o)
+	}
+	if c.hard != nil {
+		s.hard = c.hard.checkpoint(o)
 	}
 	if o > c.tailStart {
 		s.cache = c
@@ -699,6 +724,7 @@ func (s *tieredSnapshot) Close() {
 		s.pins.release()
 		s.pins = nil
 	}
+	s.hard = nil
 }
 
 func (c *TieredKVCache) dropLazy(s *tieredSnapshot) {
@@ -725,7 +751,7 @@ func (c *TieredKVCache) Restore(snapshot Snapshot, target int) bool {
 	}
 	if snapshot != nil {
 		s, ok := snapshot.(*tieredSnapshot)
-		if !ok || target > s.offset || (s.pins == nil) != (c.pins == nil) || (c.heads != 0 && c.heads != s.heads) {
+		if !ok || target > s.offset || (s.pins == nil) != (c.pins == nil) || (s.hard == nil) != (c.hard == nil) || (c.heads != 0 && c.heads != s.heads) {
 			return false
 		}
 		c.restoreSnapshot(s)
@@ -736,6 +762,9 @@ func (c *TieredKVCache) Restore(snapshot Snapshot, target int) bool {
 	}
 	if c.pins != nil {
 		c.pins.Truncate(target)
+	}
+	if c.hard != nil {
+		c.hard.Truncate(target)
 	}
 	if target >= c.tailStart {
 		c.offset = target
@@ -781,6 +810,9 @@ func (c *TieredKVCache) restoreSnapshot(s *tieredSnapshot) {
 	c.runs = runs
 	if c.pins != nil {
 		c.pins.restore(s.pins)
+	}
+	if c.hard != nil {
+		c.hard.restore(s.hard)
 	}
 	if s.cache == c {
 		// The tail is still in the live buffer at [tailStart, offset), as
@@ -828,6 +860,9 @@ func (c *TieredKVCache) Free() {
 	c.snapshots = pendingSnapshots{}
 	if c.pins != nil {
 		c.pins.Truncate(0)
+	}
+	if c.hard != nil {
+		c.hard.Truncate(0)
 	}
 }
 

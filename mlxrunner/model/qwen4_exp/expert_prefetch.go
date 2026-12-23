@@ -98,9 +98,10 @@ type prefetchConfig struct {
 }
 
 // inkling2's shipped default: the per-row tau look-ahead, 8 experts per row
-// for experts under 4 MB (Qwen 4's are 1.9 MB).
+// for experts under 4 MB (Qwen 4's are 1.9 MB). MaxRows=12 keeps deep MTP
+// verify rounds (up to 11 drafts) prefetching instead of silently dropping out.
 func defaultPrefetchConfig() prefetchConfig {
-	return prefetchConfig{Predictor: prefetchTau, N: 8, MaxRows: 8}
+	return prefetchConfig{Predictor: prefetchTau, N: 8, MaxRows: 12}
 }
 
 func (p prefetchConfig) String() string {
@@ -346,11 +347,9 @@ func (p *prefetcher) predict(s *expertSlots, scores *mlx.Array, rows int) {
 		p.jobs[t] = append(p.jobs[t], j)
 		p.queue = append(p.queue, j)
 	}
-	c.statsMu.Lock()
-	c.stats.PrefetchVisits++
-	c.stats.PrefetchPredicted += uint64(len(want))
-	c.stats.PrefetchQueued += uint64(n)
-	c.statsMu.Unlock()
+	c.fwdStats.PrefetchVisits++
+	c.fwdStats.PrefetchPredicted += uint64(len(want))
+	c.fwdStats.PrefetchQueued += uint64(n)
 	if p.hook != nil {
 		p.hook(t, ranked, want[:n])
 	}
@@ -447,15 +446,13 @@ func (p *prefetcher) settle(s *expertSlots, ids []int32) bool {
 	}
 	wait := time.Since(start)
 	c.loadSpent += wait
-	c.statsMu.Lock()
-	c.stats.PrefetchLate += late
-	c.stats.PrefetchLoaded += loaded
-	c.layerStats[s.layer].PrefetchLoads += loaded
-	c.stats.PrefetchUsed += used
-	c.stats.PrefetchWasted += wasted
-	c.stats.PrefetchFailed += failed
-	c.stats.PrefetchWait += wait
-	c.statsMu.Unlock()
+	c.fwdStats.PrefetchLate += late
+	c.fwdStats.PrefetchLoaded += loaded
+	c.fwdLayerStats[s.layer].PrefetchLoads += loaded
+	c.fwdStats.PrefetchUsed += used
+	c.fwdStats.PrefetchWasted += wasted
+	c.fwdStats.PrefetchFailed += failed
+	c.fwdStats.PrefetchWait += wait
 	return predicted
 }
 
@@ -464,10 +461,15 @@ func (p *prefetcher) settle(s *expertSlots, ids []int32) bool {
 func (p *prefetcher) settleAll() {
 	p.flush()
 	p.residual = nil
+	settled := false
 	for l, jobs := range p.jobs {
 		if len(jobs) != 0 {
 			p.settle(p.c.layers[l], nil)
+			settled = true
 		}
 		p.predicted[l] = false
+	}
+	if settled {
+		p.c.flushStats()
 	}
 }

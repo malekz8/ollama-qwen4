@@ -4,10 +4,13 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/mlxrunner/cache"
+	"github.com/ollama/ollama/mlxrunner/sample"
 )
 
 // Settings reports every OLLAMA_QWEN4_* setting as this process would apply
@@ -94,6 +97,7 @@ func Settings() []api.InklingSetting {
 
 	notThreshold := unless("expert mode is "+cfg.Mode.String(), cfg.Mode != expertModeThreshold)
 	expert(ex, envExpertTau, fmtFloat(cfg.Tau), fmtFloat(def.Tau), "read a missing expert at or above this routing weight (lower: more exact, slower)").Unused = notThreshold
+	expert(ex, envExactBoundaryLayers, strconv.Itoa(cfg.ExactBoundaryLayers), strconv.Itoa(def.ExactBoundaryLayers), "protect the first N and last N layers with exact top-8 routing (0 disables)").Unused = notThreshold
 	expert(ex, envThresholdRenorm, onOff(cfg.Renorm), onOff(def.Renorm), "on rescales the kept weights of a token with dropped experts").Unused = notThreshold
 	expert(ex, envSkipDropped, onOff(cfg.SkipDropped), onOff(def.SkipDropped), "leave dropped routes out of a decode visit's gathers (same result)").Unused = notThreshold
 	expert(ex, envExpertReaders, strconv.Itoa(cfg.Readers), strconv.Itoa(def.Readers), "threads reading experts from the SSD").Unused = noCache
@@ -117,17 +121,28 @@ func Settings() []api.InklingSetting {
 	expert(pf, envPrefetchN, strconv.Itoa(cfg.Prefetch.N), strconv.Itoa(def.Prefetch.N), "experts preloaded per row and layer").Unused = pfOff
 
 	// --- speculation ----------------------------------------------------------
-	draftTau, draftRough, draftShare := "off", fmtFloat(defaultDraftRough), "off"
+	draftTau, draftStep, draftRough, draftShare := "off", "off", fmtFloat(defaultDraftRough), "off"
 	if cfg.DraftRows.On {
 		draftTau, draftRough = fmtFloat(cfg.DraftRows.Tau), fmtFloat(cfg.DraftRows.RoughMass)
+		if cfg.DraftRows.TauStep > 0 {
+			draftStep = fmtFloat(cfg.DraftRows.TauStep)
+		}
 		if cfg.DraftRows.Share > 0 {
 			draftShare = fmtFloat(cfg.DraftRows.Share)
 		}
 	}
 	noDraftRows := firstNonEmpty(notThreshold, unless("draft rows are off", !cfg.DraftRows.On))
 	expert(spec, envDraftTau, draftTau, fmtFloat(defaultDraftTau), "a verify forward's draft row reads an expert no earlier row reads only at or above this weight (off: like row 0)").Unused = notThreshold
+	expert(spec, envDraftTauStep, draftStep, "off", "optional per-depth draft-row tau increment for deeper speculative rows (0/off: constant tau)").Unused = noDraftRows
 	expert(spec, envDraftRough, draftRough, fmtFloat(defaultDraftRough), "stop accepting at a draft row that drops more than this extra mass per visit").Unused = noDraftRows
 	expert(spec, envDraftShare, draftShare, "off", "a draft row adds a resident expert no earlier row uses only at or above this weight").Unused = noDraftRows
+	maxDraftVal := "off"
+	if v := raw(envMaxDraft); v != "" && !strings.EqualFold(v, "off") {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			maxDraftVal = strconv.Itoa(n)
+		}
+	}
+	add(spec, envMaxDraft, maxDraftVal, "off", "optional cap on MTP speculative draft depth (off: adaptive unbounded)")
 
 	lenient, lenientSet, lenientErr := parseQwen4SpecLenient(os.Getenv(envQwen4SpecLenient))
 	runnerWide := "runner-wide"
@@ -149,9 +164,34 @@ func Settings() []api.InklingSetting {
 		sv = fmtFloat(slack)
 	}
 	ignored(add(spec, envQwen4SpecSlack, sv, "off", "accept a draft with min(1, (1+eps) p/q): off or eps > 0 (lossy at T > 0)"), slackErr, "off")
+	klMu, klMuErr := parseQwen4KLMu(os.Getenv(envQwen4KLMu))
+	kmv := "off"
+	if klMu > 0 {
+		kmv = fmtFloat(klMu)
+	}
+	ignored(add(spec, envQwen4KLMu, kmv, "off", "KKT KL-optimal speculative acceptance penalty mu: off or mu > 0 (smaller mu = higher acceptance/KLD)"), klMuErr, "off")
+	klTarget, klTargetErr := parseQwen4KLTarget(os.Getenv(envQwen4KLTarget))
+	ktv := "off"
+	if klTarget > 0 {
+		ktv = fmtFloat(klTarget)
+	}
+	ignored(add(spec, envQwen4KLTarget, ktv, "off", "closed-loop per-token speculative KLD target in nats: off or t > 0"), klTargetErr, "off")
 
+	dfDir := dflashDirFromEnv()
+	dfVal := "off"
+	if dfDir != "" {
+		dfVal = dfDir
+	}
+	dfItem := add(spec, envDFlashDir, dfVal, "off", "external DFlash/DFlash2 draft checkpoint directory (replaces MTP when set)")
+	if dfDir != "" {
+		if _, err := os.Stat(filepath.Join(dfDir, "config.json")); err != nil {
+			fail(dfItem, fmt.Errorf("%s: %w", envDFlashDir, err))
+		}
+	}
 	mtpFile := add(spec, envMTPFile, path(envMTPFile), "off", "safetensors file replacing the checkpoint's MTP head (with PATH.quant.json)")
-	if p := raw(envMTPFile); p != "" {
+	if dfDir != "" {
+		mtpFile.Unused = "external DFlash drafter is active"
+	} else if p := mtpFilePathFromEnv(); p != "" {
 		_, err := os.Stat(p)
 		if err == nil {
 			_, err = readMTPFileQuant(p + ".quant.json")
@@ -170,6 +210,69 @@ func Settings() []api.InklingSetting {
 	}
 	idFile(envMTPExperts, "JSON {\"ids\": [...]}: the MTP head keeps only these experts")
 	idFile(envDraftVocab, "JSON {\"ids\": [...]}: the MTP drafter proposes only these tokens")
+
+	// --- kv cache -------------------------------------------------------------
+	const kv = "qwen4 kv cache"
+	tiers, tierErr := loadKVTiers()
+	ts, tsErr := kvTierSettings()
+	dt := cache.DefaultTierConfig()
+	kvModeVal := "bf16"
+	if tiers != nil {
+		kvModeVal = "tiered"
+	}
+	kvMode := add(kv, envKV, kvModeVal, "bf16", "KV cache of the 10 full-attention layers and MTP head: bf16 or tiered (age-quantized q8/q4)")
+	notTiered := ""
+	if tiers == nil {
+		notTiered = "KV is bf16"
+	}
+	for _, f := range []struct {
+		env       string
+		val, dflt int
+		help      string
+	}{
+		{envKVRecent, ts.Recent, dt.Recent, "newest tokens kept bf16"},
+		{envKVQ8, ts.Q8, dt.Q8, "tokens younger than this are 8-bit"},
+		{envKVQ4, ts.Q4, dt.Q4, "tokens younger than this are 4-bit; older ones use the floor"},
+		{envKVFloor, ts.FloorBits, dt.FloorBits, "bits of the oldest tokens: 4, 3 or 2"},
+		{envKVBlock, ts.Block, dt.Block, "demotion block (tokens)"},
+		{envKVGroup, ts.GroupSize, dt.GroupSize, "quantization group along head_dim"},
+	} {
+		s := add(kv, f.env, strconv.Itoa(f.val), strconv.Itoa(f.dflt), f.help)
+		s.Unused = notTiered
+		if err := firstErr(tierErr, tsErr); err != nil && strings.Contains(err.Error(), f.env) {
+			s.Value, s.Error = os.Getenv(f.env), err.Error()
+		}
+	}
+	if tierErr != nil && strings.Contains(tierErr.Error(), envKV+"=") {
+		kvMode.Value, kvMode.Error = os.Getenv(envKV), tierErr.Error()
+	} else if tsErr != nil && !strings.Contains(tsErr.Error(), envKV+"_") {
+		kvMode.Value, kvMode.Error = os.Getenv(envKV), tsErr.Error()
+	}
+	hr, hrErr := kvHardRejectFromEnv()
+	hrVal := "off"
+	if hr > 0 {
+		hrVal = fmtFloat(hr)
+	}
+	hrs := add(kv, envKVHardReject, hrVal, fmtFloat(defaultKVHardReject), "keep a demotion block at q8 (never q4) when its MTP rejection rate is at least this fraction (0/off: disable)")
+	hrs.Unused = notTiered
+	fail(hrs, hrErr)
+
+	pin, pinErr := KVPinFromEnv()
+	pinRoles, pinMax := "none", strconv.Itoa(pin.Max)
+	if pin.Enabled() {
+		pinRoles, _, _ = strings.Cut(pin.String(), ":")
+		pinRoles = strings.ReplaceAll(pinRoles, "+", ",")
+	}
+	p1 := add(kv, envKVPin, pinRoles, "system,user", "ChatML roles kept bf16: any of system, user, tool, or none")
+	p2 := add(kv, envKVPinMax, pinMax, strconv.Itoa(DefaultKVPinMax), "pinned tokens per sequence before the oldest may be demoted (0: no cap)")
+	p1.Unused, p2.Unused = notTiered, notTiered
+	if pinErr != nil {
+		if strings.Contains(pinErr.Error(), envKVPinMax) {
+			p2.Value, p2.Error = os.Getenv(envKVPinMax), pinErr.Error()
+		} else {
+			p1.Value, p1.Error = os.Getenv(envKVPin), pinErr.Error()
+		}
+	}
 
 	// --- adapters -------------------------------------------------------------
 	lora := add("qwen4 adapters", envLoRA, path(envLoRA), "off", "runtime LoRA adapters: name=dir[,name=dir...] (PEFT directories)")
@@ -191,6 +294,33 @@ func Settings() []api.InklingSetting {
 	ignored(add(kern, envFuse, onOff(fuseOn), "on", "merged decode projections and fused small kernels (bit identical); off runs the unfused graph"), fuseErr, "on")
 	add(kern, "OLLAMA_QWEN4_HC_METAL", onOff(hcMetalKernels), "on", "fused Metal kernels for StreamRMSNorm, HCMix, and HCInject")
 	add(kern, envEagerCache, onOff(parseEagerCache(os.Getenv(envEagerCache))), "on", "evaluate each layer's cache writes as it goes; off leaves them to the forward's final evaluation")
+
+	// --- thinking ---------------------------------------------------------------
+	const th = "qwen4 thinking"
+	tb, tbErr := thinkBiasFromEnv()
+	bias := add(th, envThinkBias, sample.FormatThinkMarkerBias(tb.Bias), sample.FormatThinkMarkerBias(sample.DefaultThinkMarkerBias), "logit bias on hesitation words inside <think>; off or 0 disables")
+	markers := "paper+line"
+	if !tb.LineStart {
+		markers = "paper"
+	}
+	mk := add(th, envThinkMarkers, markers, "paper+line", "penalized words: paper, or paper+line (adds line-start Wait, Hmm, ...)")
+	if tb.Bias == 0 {
+		mk.Unused = "think bias is off"
+	}
+	if tbErr != nil {
+		if strings.Contains(tbErr.Error(), envThinkMarkers) {
+			mk.Value, mk.Error = os.Getenv(envThinkMarkers), tbErr.Error()
+		} else {
+			bias.Value, bias.Error = os.Getenv(envThinkBias), tbErr.Error()
+		}
+	}
+	dryCfg, dryErr := sample.ParseDRYSpec(drySpecFromEnv())
+	dryVal := "off"
+	if dryCfg != nil {
+		dryVal = dryCfg.String()
+	}
+	dryItem := add(th, envDRY, dryVal, "off", "DRY n-gram loop breaker: off, on, or mult[:base[:allowed[:last_n]]]")
+	fail(dryItem, dryErr)
 
 	// --- memory ---------------------------------------------------------------
 	const mem, dbg = "qwen4 memory", "qwen4 debug"
@@ -267,4 +397,13 @@ func firstNonEmpty(s ...string) string {
 		}
 	}
 	return ""
+}
+
+func firstErr(errs ...error) error {
+	for _, e := range errs {
+		if e != nil {
+			return e
+		}
+	}
+	return nil
 }

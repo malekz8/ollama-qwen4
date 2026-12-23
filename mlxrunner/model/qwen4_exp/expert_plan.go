@@ -111,7 +111,7 @@ func parseSlotPlan(v string, getenv func(string) string) (slotPlan, error) {
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return p, fmt.Errorf("%s: %w", envSlotPlan, err)
+		return p, fmt.Errorf("%s: %w", envSlotPlan, &slotPlanReadError{err: err})
 	}
 	var head struct {
 		Kind string `json:"kind"`
@@ -144,6 +144,16 @@ func parseSlotPlan(v string, getenv func(string) string) (slotPlan, error) {
 		p.weights[l.Layer] = l.Slots
 	}
 	return p, nil
+}
+
+type slotPlanReadError struct{ err error }
+
+func (e *slotPlanReadError) Error() string { return e.err.Error() }
+func (e *slotPlanReadError) Unwrap() error { return e.err }
+
+func isSlotPlanReadError(err error) bool {
+	var re *slotPlanReadError
+	return errors.As(err, &re)
 }
 
 // rebalanceConfig is OLLAMA_QWEN4_SLOT_REBALANCE: off (default), on, or the

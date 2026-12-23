@@ -201,12 +201,14 @@ func (s *expertSlots) resize(n int) error {
 			idx[i] = int32(keep[i])
 		}
 	}
+	idxArr := mlx.FromValues(idx, n)
 	for _, arr := range s.arrays() {
 		mlx.Scoped(func() {
-			arr.Set(mlx.Take(arr, mlx.FromValues(idx, n), 0))
+			arr.Set(mlx.Take(arr, idxArr, 0))
 		})
 		mlx.Eval(arr)
 	}
+	s.resizeLoRABanks(idxArr)
 	slotExpert := make([]int, n)
 	lastUse := make([]uint64, n)
 	for i := range s.expertSlot {
@@ -225,5 +227,7 @@ func (s *expertSlots) resize(n int) error {
 		}
 	}
 	s.slotExpert, s.lastUse, s.slots = slotExpert, lastUse, n
+	s.hasCachedViews = false
+	s.cachedViews = [expertParts][]byte{}
 	return nil
 }

@@ -42,12 +42,8 @@ const (
 
 var expertEventsIdle = 10 * time.Second
 
-func expertEventsEnabled() bool {
-	on, always := parseExpertEvents(os.Getenv(envExpertEvents))
-	if always {
-		expertEventsIdle = 0
-	}
-	return on
+func expertEventsEnabled() (on, always bool) {
+	return parseExpertEvents(os.Getenv(envExpertEvents))
 }
 
 // parseExpertEvents reads OLLAMA_QWEN4_EXPERT_EVENTS: off (0, false, off,
@@ -159,6 +155,7 @@ type expertEvents struct {
 	c *expertCache
 
 	// Model goroutine only.
+	idle    time.Duration // 0 means always record (OLLAMA_QWEN4_EXPERT_EVENTS=always)
 	decode  bool
 	record  bool
 	cur     eventForward
@@ -180,14 +177,19 @@ type expertEvents struct {
 }
 
 func newExpertEvents(c *expertCache) *expertEvents {
-	if !expertEventsEnabled() {
+	on, always := expertEventsEnabled()
+	if !on {
 		return nil
 	}
 	if c.experts > eventMaxExperts {
 		slog.Warn("Qwen expert events off: too many experts", "experts", c.experts, "max", eventMaxExperts)
 		return nil
 	}
-	return &expertEvents{c: c, ring: make([]eventForward, expertEventsForwards)}
+	idle := expertEventsIdle
+	if always {
+		idle = 0
+	}
+	return &expertEvents{c: c, idle: idle, ring: make([]eventForward, expertEventsForwards)}
 }
 
 func (ev *expertEvents) beginForward(forward uint64, rowsPerSeq int) {
@@ -201,10 +203,10 @@ func (ev *expertEvents) beginForward(forward uint64, rowsPerSeq int) {
 }
 
 func (ev *expertEvents) watched() bool {
-	if expertEventsIdle <= 0 {
+	if ev.idle <= 0 {
 		return true
 	}
-	return time.Since(time.Unix(0, ev.watchedAt.Load())) < expertEventsIdle
+	return time.Since(time.Unix(0, ev.watchedAt.Load())) < ev.idle
 }
 
 // visit records a visit after its routing read and keep decisions: ids and
@@ -296,17 +298,21 @@ func (ev *expertEvents) endForward(tokens int) {
 	c := ev.c
 	ev.open = nil
 	ev.cur.tokens = tokens
-	resident := make([]expertMask, len(c.layers))
-	for l, s := range c.layers {
-		for x, slot := range s.expertSlot {
-			if slot >= 0 {
-				resident[l].set(x)
+	var resident []expertMask
+	var stats ExpertCacheStats
+	watched := ev.record || ev.watched()
+	if watched {
+		resident = make([]expertMask, len(c.layers))
+		for l, s := range c.layers {
+			for x, slot := range s.expertSlot {
+				if slot >= 0 {
+					resident[l].set(x)
+				}
 			}
 		}
-	}
-	var stats ExpertCacheStats
-	if c.store != nil {
-		stats = c.Stats()
+		if c.store != nil {
+			stats = c.Stats()
+		}
 	}
 	kind := 1
 	if ev.decode {
@@ -331,8 +337,10 @@ func (ev *expertEvents) endForward(tokens int) {
 		ev.held = min(ev.held+1, len(ev.ring))
 	}
 	ev.latest = ev.cur.forward
-	ev.resident = resident
-	ev.stats, ev.statsAt = stats, ev.cur.forward
+	if watched {
+		ev.resident = resident
+		ev.stats, ev.statsAt = stats, ev.cur.forward
+	}
 	ev.cur = eventForward{}
 }
 
@@ -360,6 +368,9 @@ func (ev *expertEvents) snapshot(since uint64, limit int, withResident bool) api
 		resp.Plan = append(resp.Plan, api.InklingExpertVisit{Layer: l, Pass: 0})
 		resp.Slots = append(resp.Slots, s.slots)
 	}
+	slotBytes := c.Stats().SlotBytes
+	resp.SlotBytes = slotBytes
+	resp.SlotMB = float64(slotBytes) / 1e6
 
 	ev.mu.Lock()
 	var forwards []eventForward

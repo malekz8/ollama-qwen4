@@ -42,10 +42,10 @@ func Qwen4StreamRMSNorm(x, weight, eps *Array) *Array {
 	return outs[0]
 }
 
-// Qwen4HCMix computes sum_s(streams[b,l,s,h] * sigmoid(mix[b,l,s,h])) * invCount
+// Qwen4HCMix computes sum_s(streams[b,l,s,h] * sigmoid(mix[b,l,s,h])) / S
 // in one Metal kernel launch, returning [B, L, H] in streams' dtype.
-func Qwen4HCMix(streams, mix, invCount *Array) *Array {
-	if streams == nil || mix == nil || invCount == nil || !MetalIsAvailable() || !isAppleGPU() {
+func Qwen4HCMix(streams, mix *Array) *Array {
+	if streams == nil || mix == nil || !MetalIsAvailable() || !isAppleGPU() {
 		return nil
 	}
 	dt := streams.DType()
@@ -67,7 +67,7 @@ func Qwen4HCMix(streams, mix, invCount *Array) *Array {
 	outs, ok := qwen4HCMixKernel.applyMetal(gpuLaunch{
 		dtypes: []gpuDTypeArg{{"T", dt}},
 		ints:   []gpuIntArg{{"Streams", s}, {"Width", h}},
-		inputs: []*Array{streams, mix, invCount},
+		inputs: []*Array{streams, mix},
 		outputs: []gpuOutputSpec{
 			{"out", []int32{int32(b), int32(l), int32(h)}, dt},
 		},
@@ -80,10 +80,10 @@ func Qwen4HCMix(streams, mix, invCount *Array) *Array {
 	return outs[0]
 }
 
-// Qwen4HCInject computes residual + (2 * sigmoid(logits * invCount)) * branch
+// Qwen4HCInject computes residual + (2 * sigmoid(logits / S)) * branch
 // in one Metal kernel launch, returning [B, L, S, H] in residual's dtype.
-func Qwen4HCInject(residual, branch, logits, invCount *Array) *Array {
-	if residual == nil || branch == nil || logits == nil || invCount == nil || !MetalIsAvailable() || !isAppleGPU() {
+func Qwen4HCInject(residual, branch, logits *Array) *Array {
+	if residual == nil || branch == nil || logits == nil || !MetalIsAvailable() || !isAppleGPU() {
 		return nil
 	}
 	dt := residual.DType()
@@ -106,7 +106,7 @@ func Qwen4HCInject(residual, branch, logits, invCount *Array) *Array {
 	outs, ok := qwen4HCInjectKernel.applyMetal(gpuLaunch{
 		dtypes: []gpuDTypeArg{{"T", dt}},
 		ints:   []gpuIntArg{{"Streams", s}, {"Width", h}},
-		inputs: []*Array{residual, branch, logits, invCount},
+		inputs: []*Array{residual, branch, logits},
 		outputs: []gpuOutputSpec{
 			{"out", []int32{int32(b), int32(l), int32(s), int32(h)}, dt},
 		},
@@ -157,7 +157,7 @@ for (uint c = tid; c < Width; c += 256) {
 
 var qwen4HCMixKernel = &gpuKernel{
 	name:    "qwen4_hc_mix",
-	inputs:  []string{"streams", "mix", "invCount"},
+	inputs:  []string{"streams", "mix"},
 	outputs: []string{"out"},
 	metal: gpuSource{source: `
 uint col = thread_position_in_grid.x;
@@ -178,7 +178,7 @@ out[row * Width + col] = T(float(s_t) / float(cnt));
 
 var qwen4HCInjectKernel = &gpuKernel{
 	name:    "qwen4_hc_inject",
-	inputs:  []string{"residual", "branch", "logits", "invCount"},
+	inputs:  []string{"residual", "branch", "logits"},
 	outputs: []string{"out"},
 	metal: gpuSource{source: `
 uint col = thread_position_in_grid.x;

@@ -184,6 +184,12 @@ type expertCache struct {
 	clock    uint64
 	forwards uint64
 
+	// fwdStats and fwdLayerStats accumulate counters on the forward goroutine
+	// without locking and are flushed into stats/layerStats under statsMu once
+	// per forward (endForward / flushStats).
+	fwdStats      ExpertCacheStats
+	fwdLayerStats []layerCounters
+
 	statsMu sync.Mutex
 	stats   ExpertCacheStats
 	// logged is the snapshot of the last LogRequestStats.
@@ -225,8 +231,13 @@ func newExpertCache(cfg expertCacheConfig, store *expertStore, experts, topK int
 	}
 	c.stats.Mode = cfg.Mode.String()
 	c.layerStats = make([]layerCounters, len(store.layers))
+	c.fwdLayerStats = make([]layerCounters, len(store.layers))
+	trackReuse := cfg.LayerStatsPath != "" || cfg.Rebalance.On
 	for l := range c.layerStats {
 		c.layerStats[l].Reuse = make([]uint64, experts)
+		if trackReuse {
+			c.fwdLayerStats[l].Reuse = make([]uint64, experts)
+		}
 	}
 	c.pf = newPrefetcher(c, cfg.Prefetch, len(store.layers))
 	c.stats.Prefetch = cfg.Prefetch.String()
@@ -337,15 +348,75 @@ func (c *expertCache) beginForward(seqs, rows int) {
 	}
 }
 
-// endForward counts the forward's tokens and returns hidden unchanged.
+// endForward counts the forward's tokens, flushes batched stats under statsMu
+// once, and returns hidden unchanged.
 func (c *expertCache) endForward(hidden *mlx.Array, tokens int) *mlx.Array {
 	c.pf.residual = nil
-	c.statsMu.Lock()
-	c.stats.Tokens += uint64(tokens)
-	c.stats.Forwards++
-	c.statsMu.Unlock()
+	c.fwdStats.Tokens += uint64(tokens)
+	c.fwdStats.Forwards++
+	c.flushStats()
 	c.events.endForward(tokens)
 	return hidden
+}
+
+// flushStats merges the forward-goroutine accumulators into stats/layerStats
+// under a single statsMu acquisition.
+func (c *expertCache) flushStats() {
+	d := c.fwdStats
+	c.fwdStats = ExpertCacheStats{}
+	c.statsMu.Lock()
+	s := &c.stats
+	s.Tokens += d.Tokens
+	s.Forwards += d.Forwards
+	s.Routes += d.Routes
+	s.Hits += d.Hits
+	s.Misses += d.Misses
+	s.Loads += d.Loads
+	s.TokenVisits += d.TokenVisits
+	s.Dropped += d.Dropped
+	s.DroppedMass += d.DroppedMass
+	s.ReadWait += d.ReadWait
+	s.RoutingSyncs += d.RoutingSyncs
+	s.SyncWait += d.SyncWait
+	s.InstallTime += d.InstallTime
+	s.HostTime += d.HostTime
+	s.Segmented += d.Segmented
+	s.Segments += d.Segments
+	s.OverlapVisits += d.OverlapVisits
+	s.DirectLoads += d.DirectLoads
+	s.PrefetchVisits += d.PrefetchVisits
+	s.PrefetchPredicted += d.PrefetchPredicted
+	s.PrefetchQueued += d.PrefetchQueued
+	s.PrefetchLate += d.PrefetchLate
+	s.PrefetchLoaded += d.PrefetchLoaded
+	s.PrefetchUsed += d.PrefetchUsed
+	s.PrefetchWasted += d.PrefetchWasted
+	s.PrefetchFailed += d.PrefetchFailed
+	s.PrefetchMisses += d.PrefetchMisses
+	s.PrefetchWait += d.PrefetchWait
+	for l := range c.fwdLayerStats {
+		fl := &c.fwdLayerStats[l]
+		if fl.Routes|fl.Misses|fl.Hits|fl.Loads|fl.PrefetchLoads|fl.DecodeVisits|fl.Needs|fl.Cold == 0 {
+			continue
+		}
+		lc := &c.layerStats[l]
+		lc.Routes += fl.Routes
+		lc.Hits += fl.Hits
+		lc.Misses += fl.Misses
+		lc.Loads += fl.Loads
+		lc.PrefetchLoads += fl.PrefetchLoads
+		lc.DecodeVisits += fl.DecodeVisits
+		lc.Needs += fl.Needs
+		lc.Cold += fl.Cold
+		for i, v := range fl.Reuse {
+			if v != 0 {
+				lc.Reuse[i] += v
+				fl.Reuse[i] = 0
+			}
+		}
+		fl.Routes, fl.Hits, fl.Misses, fl.Loads, fl.PrefetchLoads, fl.DecodeVisits, fl.Needs, fl.Cold = 0, 0, 0, 0, 0, 0, 0, 0
+	}
+	c.statsMu.Unlock()
 }
 
 // Stats returns a copy of the counters.
@@ -391,10 +462,8 @@ func (c *expertCache) markBoundary() {
 
 func (c *expertCache) syncDone(start time.Time) time.Time {
 	now := time.Now()
-	c.statsMu.Lock()
-	c.stats.RoutingSyncs++
-	c.stats.SyncWait += now.Sub(start)
-	c.statsMu.Unlock()
+	c.fwdStats.RoutingSyncs++
+	c.fwdStats.SyncWait += now.Sub(start)
 	c.loadSpent = 0
 	return now
 }
@@ -402,51 +471,37 @@ func (c *expertCache) syncDone(start time.Time) time.Time {
 func (c *expertCache) hostDone(start time.Time) {
 	d := time.Since(start) - c.loadSpent
 	c.loadSpent = 0
-	c.statsMu.Lock()
-	c.stats.HostTime += max(d, 0)
-	c.statsMu.Unlock()
+	c.fwdStats.HostTime += max(d, 0)
 }
 
 func (c *expertCache) addInstall(d time.Duration) {
-	c.statsMu.Lock()
-	c.stats.InstallTime += d
-	c.statsMu.Unlock()
+	c.fwdStats.InstallTime += d
 }
 
 func (c *expertCache) addReadWait(d time.Duration) {
-	c.statsMu.Lock()
-	c.stats.ReadWait += d
-	c.statsMu.Unlock()
+	c.fwdStats.ReadWait += d
 	c.events.addWait(d)
 }
 
 func (c *expertCache) countRoutes(routes, misses int) {
-	c.statsMu.Lock()
-	c.stats.Routes += uint64(routes)
-	c.stats.Misses += uint64(misses)
-	c.stats.Hits += uint64(routes - misses)
-	c.statsMu.Unlock()
+	c.fwdStats.Routes += uint64(routes)
+	c.fwdStats.Misses += uint64(misses)
+	c.fwdStats.Hits += uint64(routes - misses)
 }
 
 func (c *expertCache) countDropped(routes int, mass float64) {
-	c.statsMu.Lock()
-	c.stats.Dropped += uint64(routes)
-	c.stats.DroppedMass += mass
-	c.statsMu.Unlock()
+	c.fwdStats.Dropped += uint64(routes)
+	c.fwdStats.DroppedMass += mass
 }
 
 func (c *expertCache) countVisit(rows int) {
-	c.statsMu.Lock()
-	c.stats.TokenVisits += uint64(rows)
-	c.statsMu.Unlock()
+	c.fwdStats.TokenVisits += uint64(rows)
 }
 
 func (c *expertCache) countLoads(layer, n int) {
-	c.statsMu.Lock()
-	c.stats.Loads += uint64(n)
-	c.layerStats[layer].Loads += uint64(n)
+	c.fwdStats.Loads += uint64(n)
+	c.fwdLayerStats[layer].Loads += uint64(n)
 	c.events.addLoads(n)
-	c.statsMu.Unlock()
 }
 
 func (c *expertCache) buffer(size int64) []byte {

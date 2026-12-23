@@ -10,7 +10,6 @@ import (
 
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/envconfig"
-	"github.com/ollama/ollama/mlxrunner/model/inkling2"
 	"github.com/ollama/ollama/mlxrunner/model/qwen4_exp"
 )
 
@@ -28,7 +27,6 @@ var inklingServiceEnvs = []string{
 // the next model load.
 func (s *Server) InklingSettingsHandler(c *gin.Context) {
 	var resp api.InklingSettingsResponse
-	var params map[string]any
 	name := c.Query("model")
 	if c.Request.Method == http.MethodPost && c.Request.ContentLength != 0 {
 		var req api.InklingSettingsRequest
@@ -39,10 +37,10 @@ func (s *Server) InklingSettingsHandler(c *gin.Context) {
 		name = req.Model
 	}
 	if name != "" {
-		if m, err := GetModel(name); err == nil {
-			params, resp.Model = m.Options, name
+		if _, err := GetModel(name); err == nil {
+			resp.Model = name
 		} else {
-			resp.Note = fmt.Sprintf("model %q: %v; expert_mode shown without its Modelfile parameters", name, err)
+			resp.Note = fmt.Sprintf("model %q: %v", name, err)
 		}
 	}
 	env := envconfig.AsMap()
@@ -61,7 +59,6 @@ func (s *Server) InklingSettingsHandler(c *gin.Context) {
 		}
 		resp.Settings = append(resp.Settings, api.InklingSetting{Group: "service", Name: name, Value: value, Source: src, Help: v.Description})
 	}
-	resp.Settings = append(resp.Settings, inkling2.Settings(params)...)
 	resp.Settings = append(resp.Settings, qwen4_exp.Settings()...) // groups "qwen4 ..."
 	resp.Settings = append(resp.Settings, inklingWebSetting())
 	c.JSON(http.StatusOK, resp)

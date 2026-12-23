@@ -1,6 +1,8 @@
 package qwen4_exp
 
 import (
+	"log/slog"
+	"os"
 	"regexp"
 	"slices"
 	"strings"
@@ -21,9 +23,13 @@ var mainExpertBank = regexp.MustCompile(`^model\.(language_model\.)?layers\.\d+\
 // banks (read from the blobs into a fixed slot budget) and the Engram
 // n-gram tables (read from host-mapped blobs, not wired) and, with
 // OLLAMA_QWEN4_EMBED=ssd, the token embedding (rows read on demand), plus the slot
-// budget and the MLX buffer-cache cap. ok is false when the manifest is not
-// a Qwen 4 checkpoint or the cache is off; the caller then keeps its own
-// estimate (all tensors).
+// budget and the MLX buffer-cache cap. When OLLAMA_QWEN4_MTP_FILE replaces the
+// checkpoint's MTP head, that file's size replaces the manifest's mtp.* bytes.
+//
+// ResidentBytes parses only the settings that affect resident memory (mode,
+// MLX cache cap, expert budget, embedding mode, MTP file) and does not read
+// OLLAMA_QWEN4_SLOT_PLAN from disk, so an unreadable slot plan file can never
+// cause a false 32.6 GiB fallback.
 func ResidentBytes(m *manifest.Manifest) (int64, bool) {
 	var config struct {
 		Architectures []string `json:"architectures"`
@@ -34,11 +40,29 @@ func ResidentBytes(m *manifest.Manifest) (int64, bool) {
 	if !slices.ContainsFunc(config.Architectures, func(a string) bool { return slices.Contains(qwen4Architectures, a) }) {
 		return 0, false
 	}
-	cfg, enabled, err := loadExpertCacheConfig()
-	if err != nil || !enabled {
+	budgetBytes, mlxCacheMB, enabled, err := loadResidentCacheSizing(os.Getenv)
+	if err != nil {
+		slog.Warn("qwen4 ResidentBytes: invalid expert cache config; falling back to full manifest size", "error", err)
 		return 0, false
 	}
-	embedSSD, _ := embedFromSSD()
+	if !enabled {
+		return 0, false
+	}
+	embedSSD, err := embedFromSSD()
+	if err != nil {
+		slog.Warn("qwen4 ResidentBytes: invalid embedding mode; assuming ram", "error", err)
+	}
+	mtpReplacePath := mtpFilePathFromEnv()
+	var mtpFileBytes int64
+	mtpReplaced := false
+	if mtpReplacePath != "" {
+		if info, err := os.Stat(mtpReplacePath); err == nil {
+			mtpFileBytes = info.Size()
+			mtpReplaced = true
+		} else {
+			slog.Warn("qwen4 ResidentBytes: could not stat MTP replacement file; using manifest MTP size", "path", mtpReplacePath, "error", err)
+		}
+	}
 	var resident int64
 	for _, layer := range m.TensorLayers() {
 		if mainExpertBank.MatchString(layer.Name) || strings.Contains(layer.Name, ".ple_embedding.ngram_embedding.") {
@@ -47,7 +71,13 @@ func ResidentBytes(m *manifest.Manifest) (int64, bool) {
 		if embedSSD && slices.Contains(embedBlobNames, layer.Name) {
 			continue
 		}
+		if mtpReplaced && strings.HasPrefix(layer.Name, "mtp.") {
+			continue
+		}
 		resident += layer.Size
 	}
-	return resident + cfg.BudgetBytes + int64(cfg.MLXCacheMB)<<20, true
+	if mtpReplaced {
+		resident += mtpFileBytes
+	}
+	return resident + budgetBytes + int64(mlxCacheMB)<<20, true
 }

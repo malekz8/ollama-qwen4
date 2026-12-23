@@ -31,9 +31,13 @@ func newMTPDrafter(s *speculation) *mtpDrafter {
 	return &mtpDrafter{spec: s}
 }
 
-// draftLimit reports no bound; the head makes one call per draft token, so
-// any depth is reachable.
-func (d *mtpDrafter) draftLimit() int { return 0 }
+// draftLimit reports the model's optional draft depth cap, or 0 when unbounded.
+func (d *mtpDrafter) draftLimit() int {
+	if lim, ok := d.spec.draft.(interface{ DraftLimit() int }); ok {
+		return lim.DraftLimit()
+	}
+	return 0
+}
 
 // open returns the drafting session for one request, its pairing frontier
 // synced to the draft caches' restored offset.

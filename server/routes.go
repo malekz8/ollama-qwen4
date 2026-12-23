@@ -739,6 +739,12 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 		}
 	}
 
+	appliedAdapter := "none"
+	if opts != nil && opts.Adapter != "" {
+		appliedAdapter = opts.Adapter
+	}
+	c.Header("X-Adapter-Applied", appliedAdapter)
+
 	ch := make(chan any)
 	go func() {
 		// TODO (jmorganca): avoid building the response twice both here and below
@@ -748,6 +754,7 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 		ctx, cancel := context.WithCancel(c.Request.Context())
 		defer cancel()
 		var parserErr error
+		adapterSent := false
 
 		// A raw prompt gives no way to tell where the response starts, so the
 		// format applies from its first token.
@@ -771,6 +778,10 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 			ThinkingClose:   thinkingClose,
 			FormatFrames:    formatFrames,
 		}, func(cr llm.CompletionResponse) {
+			if !adapterSent && cr.AppliedAdapter != "" {
+				adapterSent = true
+				ch <- responseHeader{key: "X-Adapter-Applied", value: cr.AppliedAdapter}
+			}
 			res := api.GenerateResponse{
 				Model:     req.Model,
 				CreatedAt: time.Now().UTC(),
@@ -858,6 +869,10 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 		var sbContent strings.Builder
 		for rr := range ch {
 			switch t := rr.(type) {
+			case responseHeader:
+				if !c.Writer.Written() {
+					c.Header(t.key, t.value)
+				}
 			case api.GenerateResponse:
 				sbThinking.WriteString(t.Thinking)
 				sbContent.WriteString(t.Response)
@@ -875,6 +890,9 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 				status, ok := t["status"].(int)
 				if !ok {
 					status = http.StatusInternalServerError
+				}
+				if !c.Writer.Written() {
+					c.Header("X-Adapter-Applied", "none")
 				}
 
 				c.JSON(status, gin.H{"error": msg})
@@ -2434,6 +2452,11 @@ func (s *Server) GenerateRoutes() (http.Handler, error) {
 
 	// Inference
 	r.GET("/api/ps", s.PsHandler)
+	r.GET("/api/qwen4/settings", s.InklingSettingsHandler)
+	r.POST("/api/qwen4/settings", s.InklingSettingsHandler)
+	r.GET("/api/qwen4/experts", s.InklingExpertsHandler)
+	r.GET("/api/qwen4/adapters", s.Qwen4AdaptersHandler)
+	// Compat aliases for existing studio/scripts
 	r.GET("/api/inkling/settings", s.InklingSettingsHandler)
 	r.POST("/api/inkling/settings", s.InklingSettingsHandler)
 	r.GET("/api/inkling/experts", s.InklingExpertsHandler)
@@ -2637,52 +2660,67 @@ func waitForStream(c *gin.Context, ch chan any) {
 	c.JSON(http.StatusOK, latest)
 }
 
+type responseHeader struct {
+	key   string
+	value string
+}
+
 func streamResponse(c *gin.Context, ch chan any) {
 	c.Header("Content-Type", "application/x-ndjson")
 	c.Stream(func(w io.Writer) bool {
-		val, ok := <-ch
-		if !ok {
-			return false
-		}
-
-		// errors are provided as a gin.H with an "error" field and
-		// an optional "status" field.  For errors that are streamed
-		// before any content, we need to set the status code and
-		// content type for the error.
-		if h, ok := val.(gin.H); ok {
-			if e, ok := h["error"].(string); ok {
-				status, ok := h["status"].(int)
-				if !ok {
-					status = http.StatusInternalServerError
-				}
-
-				if !c.Writer.Written() {
-					c.Header("Content-Type", "application/json")
-					c.JSON(status, gin.H{"error": e})
-				} else {
-					if err := json.NewEncoder(c.Writer).Encode(gin.H{"error": e}); err != nil {
-						slog.Error("streamResponse failed to encode json error", "error", err)
-					}
-				}
-
+		for {
+			val, ok := <-ch
+			if !ok {
 				return false
 			}
-		}
 
-		bts, err := json.Marshal(val)
-		if err != nil {
-			slog.Info(fmt.Sprintf("streamResponse: json.Marshal failed with %s", err))
-			return false
-		}
+			if h, ok := val.(responseHeader); ok {
+				if !c.Writer.Written() {
+					c.Header(h.key, h.value)
+				}
+				continue
+			}
 
-		// Delineate chunks with new-line delimiter
-		bts = append(bts, '\n')
-		if _, err := w.Write(bts); err != nil {
-			slog.Info(fmt.Sprintf("streamResponse: w.Write failed with %s", err))
-			return false
-		}
+			// errors are provided as a gin.H with an "error" field and
+			// an optional "status" field.  For errors that are streamed
+			// before any content, we need to set the status code and
+			// content type for the error.
+			if h, ok := val.(gin.H); ok {
+				if e, ok := h["error"].(string); ok {
+					status, ok := h["status"].(int)
+					if !ok {
+						status = http.StatusInternalServerError
+					}
 
-		return true
+					if !c.Writer.Written() {
+						c.Header("X-Adapter-Applied", "none")
+						c.Header("Content-Type", "application/json")
+						c.JSON(status, gin.H{"error": e})
+					} else {
+						if err := json.NewEncoder(c.Writer).Encode(gin.H{"error": e}); err != nil {
+							slog.Error("streamResponse failed to encode json error", "error", err)
+						}
+					}
+
+					return false
+				}
+			}
+
+			bts, err := json.Marshal(val)
+			if err != nil {
+				slog.Info(fmt.Sprintf("streamResponse: json.Marshal failed with %s", err))
+				return false
+			}
+
+			// Delineate chunks with new-line delimiter
+			bts = append(bts, '\n')
+			if _, err := w.Write(bts); err != nil {
+				slog.Info(fmt.Sprintf("streamResponse: w.Write failed with %s", err))
+				return false
+			}
+
+			return true
+		}
 	})
 }
 
@@ -3003,6 +3041,10 @@ func writeChatResponse(c *gin.Context, req api.ChatRequest, ch chan any) {
 		var sbContent strings.Builder
 		for rr := range ch {
 			switch t := rr.(type) {
+			case responseHeader:
+				if !c.Writer.Written() {
+					c.Header(t.key, t.value)
+				}
 			case api.ChatResponse:
 				sbThinking.WriteString(t.Message.Thinking)
 				sbContent.WriteString(t.Message.Content)
@@ -3022,6 +3064,9 @@ func writeChatResponse(c *gin.Context, req api.ChatRequest, ch chan any) {
 				status, ok := t["status"].(int)
 				if !ok {
 					status = http.StatusInternalServerError
+				}
+				if !c.Writer.Written() {
+					c.Header("X-Adapter-Applied", "none")
 				}
 
 				c.JSON(status, gin.H{"error": msg})
@@ -3364,6 +3409,12 @@ func (s *Server) ChatHandler(c *gin.Context) {
 		toolParser = tools.NewParser(m.Template.Template, req.Tools)
 	}
 
+	appliedAdapter := "none"
+	if opts != nil && opts.Adapter != "" {
+		appliedAdapter = opts.Adapter
+	}
+	c.Header("X-Adapter-Applied", appliedAdapter)
+
 	ch := make(chan any)
 	go func() {
 		defer close(ch)
@@ -3372,6 +3423,7 @@ func (s *Server) ChatHandler(c *gin.Context) {
 		defer cancel()
 
 		var parserErr error
+		adapterSent := false
 
 		// Heartbeats: a streaming client gets a progress response whenever
 		// nothing was sent for a while (prefill, a tool call the parser holds
@@ -3396,6 +3448,10 @@ func (s *Server) ChatHandler(c *gin.Context) {
 			ThinkingClose:   thinkingClose,
 			FormatFrames:    formatFrames,
 		}, func(r llm.CompletionResponse) {
+			if !adapterSent && r.AppliedAdapter != "" {
+				adapterSent = true
+				ch <- responseHeader{key: "X-Adapter-Applied", value: r.AppliedAdapter}
+			}
 			res := api.ChatResponse{
 				Model:     req.Model,
 				CreatedAt: time.Now().UTC(),
@@ -3719,14 +3775,6 @@ func chatMessagesForRequest(m *Model, requestMessages []api.Message) []api.Messa
 
 	// Loaded runners retain m, so request messages must not share its backing slice.
 	msgs := append(slices.Clone(m.Messages), requestMessages...)
-	if m.Config.Renderer == "inkling2" {
-		// Inkling2's serving protocol maps developer instructions to system messages.
-		for i := range msgs {
-			if msgs[i].Role == "developer" {
-				msgs[i].Role = "system"
-			}
-		}
-	}
 	if msgs[len(m.Messages)].Role != "system" && m.System != "" {
 		msgs = append([]api.Message{{Role: "system", Content: m.System}}, msgs...)
 	}

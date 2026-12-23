@@ -61,3 +61,17 @@ func TestReplaceMTPTensors(t *testing.T) {
 		t.Fatal("accepted a non-MTP tensor")
 	}
 }
+
+func TestMTPFileOffDisabled(t *testing.T) {
+	for _, v := range []string{"", "off", "OFF", " off "} {
+		t.Setenv(envMTPFile, v)
+		if got := mtpFilePathFromEnv(); got != "" {
+			t.Fatalf("mtpFilePathFromEnv(%q) = %q, want empty", v, got)
+		}
+		m := &Model{}
+		replaced, err := m.mtpTensorsFromEnv(nil)
+		if err != nil || replaced {
+			t.Fatalf("mtpTensorsFromEnv(%q) = (%v, %v), want (false, nil)", v, replaced, err)
+		}
+	}
+}

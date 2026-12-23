@@ -3,12 +3,12 @@ package qwen4_exp
 
 import (
 	"fmt"
+	"log/slog"
 
 	"github.com/ollama/ollama/mlx"
 	"github.com/ollama/ollama/mlxrunner/batch"
 	"github.com/ollama/ollama/mlxrunner/cache"
 	"github.com/ollama/ollama/mlxrunner/model"
-	"github.com/ollama/ollama/mlxrunner/model/qwen3_5"
 	"github.com/ollama/ollama/mlxrunner/nn"
 	"github.com/ollama/ollama/mlxrunner/tokenizer"
 	"os"
@@ -44,7 +44,7 @@ type Model struct {
 	// DraftVocab restricts the MTP drafter's head (draft_vocab.go).
 	DraftVocab *draftVocabHead
 	MTP        *MTPHead
-	Vision     *qwen3_5.VisionAdapter
+	Vision     *VisionAdapter
 
 	*Config
 	tok         *tokenizer.Tokenizer
@@ -59,9 +59,24 @@ type Model struct {
 	// experts is the SSD expert cache of the main layers' routed banks, nil
 	// when every expert is resident (OLLAMA_QWEN4_EXPERT_MODE=resident).
 	experts *expertCache
+	// skippedMTP lists manifest mtp.* tensor names skipped when
+	// OLLAMA_QWEN4_MTP_FILE replaces the checkpoint's MTP head.
+	skippedMTP []string
 
 	// adapters are the runtime LoRA adapters (lora.go), empty without any.
-	adapters []loadedAdapter
+	adapters  []loadedAdapter
+	loraFiles []*os.File
+
+	// kvTiers enables age-tiered quantized KV on the 10 full-attention layers
+	// (and the MTP draft layer) when OLLAMA_QWEN4_KV=tiered.
+	kvTiers      *cache.TierConfig
+	kvHardReject float64
+	kvPin        KVPin
+	markers      chatMarkers
+	pinWarned    bool
+
+	// auxHiddenLayers taps layer outputs for an external DFlash/DFlash2 drafter.
+	auxHiddenLayers []int
 }
 
 // NewModel validates the publisher config before constructing runtime state.
@@ -98,16 +113,50 @@ func NewModel(root *model.Root) (model.Model, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open host-backed PLE: %w", err)
 	}
+	kvTiers, err := loadKVTiers()
+	if err != nil {
+		return nil, err
+	}
+	if kvTiers != nil {
+		if err := kvTiers.Validate(int(cfg.HeadDim)); err != nil {
+			return nil, err
+		}
+	}
+	kvHardReject, err := kvHardRejectFromEnv()
+	if err != nil {
+		return nil, err
+	}
+	kvPin, err := KVPinFromEnv()
+	if err != nil {
+		return nil, err
+	}
+	markers := chatMarkersFrom(tok)
+	if kvTiers != nil {
+		slog.Info("qwen4 tiered KV", "recent", kvTiers.Recent, "q8", kvTiers.Q8, "q4", kvTiers.Q4,
+			"floor", kvTiers.FloorBits, "block", kvTiers.Block, "group", kvTiers.GroupSize,
+			"hard_reject", kvHardReject, "pin", kvPin.String())
+	}
 	m := &Model{
-		Config:      &cfg,
-		Layers:      make([]*Layer, cfg.NumHiddenLayers),
-		tok:         tok,
-		quantBits:   bits,
-		quantGroup:  group,
-		quantMode:   mode,
-		tensorQuant: normalizeMLXTensorQuant(root.AllTensorQuant()),
-		configData:  configData,
-		hostPLE:     hostPLE,
+		Config:       &cfg,
+		Layers:       make([]*Layer, cfg.NumHiddenLayers),
+		tok:          tok,
+		quantBits:    bits,
+		quantGroup:   group,
+		quantMode:    mode,
+		tensorQuant:  normalizeMLXTensorQuant(root.AllTensorQuant()),
+		configData:   configData,
+		hostPLE:      hostPLE,
+		kvTiers:      kvTiers,
+		kvHardReject: kvHardReject,
+		kvPin:        kvPin,
+		markers:      markers,
+	}
+	if mtpFilePathFromEnv() != "" || dflashDirFromEnv() != "" {
+		for _, layer := range root.Manifest.TensorLayers() {
+			if strings.HasPrefix(layer.Name, "mtp.") {
+				m.skippedMTP = append(m.skippedMTP, layer.Name, layer.Name+".scale", layer.Name+".bias", layer.Name+".global_scale")
+			}
+		}
 	}
 	if err := m.openModelExperts(root); err != nil {
 		closeHostPLETables(hostPLE)
@@ -159,24 +208,23 @@ func (m *Model) LoadWeights(tensors map[string]*mlx.Array) error {
 	if err := m.loadLoRAFromEnv(); err != nil {
 		return err
 	}
-	if m.MTP, err = m.loadMTP(linears, tensors); err != nil {
-		return fmt.Errorf("load MTP: %w", err)
+	if dflashDirFromEnv() == "" {
+		if m.MTP, err = m.loadMTP(linears, tensors); err != nil {
+			return fmt.Errorf("load MTP: %w", err)
+		}
+		if err := m.enableMTPExperts(); err != nil {
+			return fmt.Errorf("MTP experts: %w", err)
+		}
+		if err := m.enableDraftVocab(); err != nil {
+			return fmt.Errorf("draft vocabulary: %w", err)
+		}
 	}
-	if err := m.enableMTPExperts(); err != nil {
-		return fmt.Errorf("MTP experts: %w", err)
-	}
-	if err := m.enableDraftVocab(); err != nil {
-		return fmt.Errorf("draft vocabulary: %w", err)
-	}
-	m.Vision, err = qwen3_5.NewVisionAdapter(m.configData, tensors, qwen3_5.VisionAdapterConfig{
-		HiddenSize:   m.HiddenSize,
-		RopeDim:      m.RopeDim,
-		RopeTheta:    m.RopeParameters.RopeTheta,
-		MropeSection: m.RopeParameters.MRoPESection,
-		QuantGroup:   m.quantGroup,
-		QuantBits:    m.quantBits,
-		QuantMode:    m.quantMode,
-		TensorQuant:  m.tensorQuant,
+	m.Vision, err = newVisionAdapter(m.configData, tensors, visionAdapterConfig{
+		HiddenSize:  m.HiddenSize,
+		QuantGroup:  m.quantGroup,
+		QuantBits:   m.quantBits,
+		QuantMode:   m.quantMode,
+		TensorQuant: m.tensorQuant,
 	})
 	if err != nil {
 		return fmt.Errorf("load vision tower: %w", err)
@@ -187,15 +235,28 @@ func (m *Model) LoadWeights(tensors map[string]*mlx.Array) error {
 
 func (m *Model) NewCaches() []cache.Cache {
 	caches := make([]cache.Cache, m.numCaches)
+	pins := m.newPins() // one per sequence, shared by its tiered caches
+	var hard *cache.HardBlocks
+	if m.kvTiers != nil && m.kvHardReject > 0 {
+		hard = cache.NewHardBlocks(m.kvTiers.Block, m.kvHardReject)
+	}
 	convTail := m.LinearConvKernelDim - 1
 	convDim := 2*m.LinearNumKeyHeads*m.LinearKeyHeadDim + m.LinearNumValueHeads*m.LinearValueHeadDim
 	for i, layer := range m.Layers {
 		if layer.Linear != nil {
 			caches[i] = cache.NewRecurrentCache(convTail, convDim, m.LinearNumValueHeads, m.LinearValueHeadDim, m.LinearKeyHeadDim)
 		} else {
-			caches[i] = cache.NewKVCache()
+			if m.kvTiers != nil {
+				t := cache.NewTieredKVCache(*m.kvTiers)
+				t.SetPins(pins)
+				t.SetHardBlocks(hard)
+				caches[i] = t
+			} else {
+				caches[i] = cache.NewKVCache()
+			}
 			// QSA retains raw index keys and exact 3-axis positions separately
-			// from the attention's rotated keys and values.
+			// from the attention's rotated keys and values. Positions are exact
+			// int32 triples, so the indexer side cache stays plain KVCache.
 			caches[layer.indexerCache] = cache.NewKVCache()
 		}
 		if layer.PLE != nil {
@@ -221,13 +282,25 @@ func (m *Model) Forward(b *batch.Batch, caches []cache.Layer) (*mlx.Array, *mlx.
 	if len(b.Media) > 0 {
 		embedding = m.Vision.ScatterMedia(embedding, b, 0)
 	}
+	var ropeCos, ropeSin *mlx.Array
+	if m.Config.RopeDim > 0 {
+		ropeCos, ropeSin = qsaRopeCosSin(m.Config, ropePositions)
+		ropeCos = ropeCos.AsType(embedding.DType())
+		ropeSin = ropeSin.AsType(embedding.DType())
+	}
 	hidden := expandStreams(embedding, m.Config)
 	splitMark(&splitTimes.Embed, hidden)
+	tieredBefore := firstTieredOffset(caches)
+	m.observePins(b, caches)
 	tokens := b.InputIDs.Dim(0) * b.InputIDs.Dim(1)
 	if m.experts != nil {
 		m.experts.beginForward(b.InputIDs.Dim(0), b.InputIDs.Dim(1))
 	}
 
+	var features []*mlx.Array
+	if len(m.auxHiddenLayers) > 0 {
+		features = make([]*mlx.Array, 0, len(m.auxHiddenLayers))
+	}
 	for i, layer := range m.Layers {
 		if layer.PLE != nil {
 			var tokens engramState
@@ -249,8 +322,11 @@ func (m *Model) Forward(b *batch.Batch, caches []cache.Layer) (*mlx.Array, *mlx.
 			}
 		}
 		hidden = m.layerScope(func() *mlx.Array {
-			return layer.Forward(hidden, b, c, side, ropePositions, m.Config)
+			return layer.Forward(hidden, b, c, side, ropePositions, ropeCos, ropeSin, m.Config)
 		})
+		if len(m.auxHiddenLayers) > 0 && slices.Contains(m.auxHiddenLayers, i) {
+			features = append(features, meanStreams(hidden, m.Config))
+		}
 		if eagerCache && len(caches) > 0 {
 			// The routing syncs evaluate only what the routers need; the
 			// layer's cache writes (recurrent state copies, verify snapshots,
@@ -275,10 +351,14 @@ func (m *Model) Forward(b *batch.Batch, caches []cache.Layer) (*mlx.Array, *mlx.
 	if m.experts != nil {
 		hidden = m.experts.endForward(hidden, tokens)
 	}
+	m.logKVTiers(caches, tieredBefore)
 	multiHidden := hidden
 	hidden = m.OutputMixer.Reduce(multiHidden, m.Config)
 	splitMark(&splitTimes.Tail, hidden)
 	splitForwardDone()
+	if len(features) > 0 {
+		return hidden, mlx.Concatenate(features, -1)
+	}
 	return hidden, multiHidden
 }
 
@@ -365,14 +445,14 @@ func (m *Model) loadLayer(linears model.LinearFactory, tensors map[string]*mlx.A
 	return l, nil
 }
 
-func (l *Layer) Forward(x *mlx.Array, b *batch.Batch, c, side cache.Layer, ropePositions *mlx.Array, cfg *Config) *mlx.Array {
+func (l *Layer) Forward(x *mlx.Array, b *batch.Batch, c, side cache.Layer, ropePositions, ropeCos, ropeSin *mlx.Array, cfg *Config) *mlx.Array {
 	branch, state := l.AttentionConnection.Prepare(x, cfg)
 	splitMark(&splitTimes.AttnPrep, branch)
 	if l.Linear != nil {
 		branch = l.Linear.Forward(branch, b, c, cfg)
 		splitMark(&splitTimes.DeltaNet, branch)
 	} else {
-		branch = l.Attention.Forward(branch, b, c, side, ropePositions, cfg)
+		branch = l.Attention.Forward(branch, b, c, side, ropePositions, ropeCos, ropeSin, cfg)
 		splitMark(&splitTimes.QSA, branch)
 	}
 	x = l.AttentionConnection.Inject(state, branch, cfg)
@@ -385,7 +465,7 @@ func (l *Layer) Forward(x *mlx.Array, b *batch.Batch, c, side cache.Layer, ropeP
 	}
 	branch, state = l.MLPConnection.Prepare(x, cfg)
 	splitMark(&splitTimes.MLPPrep, branch)
-	branch = l.MoE.Forward(branch, cfg)
+	branch = l.MoE.forwardBatch(branch, b, cfg)
 	splitMark(&splitTimes.Experts, branch)
 	x = l.MLPConnection.Inject(state, branch, cfg)
 	splitMark(&splitTimes.MLPInject, x)

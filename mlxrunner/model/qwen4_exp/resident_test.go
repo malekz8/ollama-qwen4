@@ -1,6 +1,8 @@
 package qwen4_exp
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -52,5 +54,36 @@ func TestResidentBytesSkipsBanksAndEngram(t *testing.T) {
 	other := &manifest.Manifest{Layers: append([]manifest.Layer{config("Qwen3MoeForCausalLM")}, tensors...)}
 	if _, ok := ResidentBytes(other); ok {
 		t.Fatal("estimate for another architecture")
+	}
+
+	// Unreadable OLLAMA_QWEN4_SLOT_PLAN (e.g. macOS TCC on ~/Desktop) must NOT
+	// cause ResidentBytes to fail and fall back to the full 32.6 GiB manifest.
+	t.Setenv(envSlotPlan, filepath.Join(t.TempDir(), "nonexistent-slot-plan.json"))
+	t.Setenv(envEmbed, "")
+	got, ok = ResidentBytes(m)
+	if want := int64(300+50_000+20) + 2000e6 + defaultMLXCacheMB<<20; !ok || got != want {
+		t.Fatalf("unreadable slot plan: ResidentBytes = %d, %v; want %d", got, ok, want)
+	}
+	// loadExpertCacheConfigForLoad must fall back to uniform slots on unreadable file.
+	cfg, enabled, err := loadExpertCacheConfigForLoad()
+	if err != nil || !enabled || cfg.SlotPlan.kind != planUniform {
+		t.Fatalf("loadExpertCacheConfigForLoad = (%+v, %v, %v), want uniform fallback", cfg.SlotPlan, enabled, err)
+	}
+
+	// OLLAMA_QWEN4_MTP_FILE replaces manifest mtp.* bytes with the replacement file size.
+	mtpFile := filepath.Join(t.TempDir(), "mtp-Q5_K.safetensors")
+	if err := os.WriteFile(mtpFile, make([]byte, 12_345), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(envMTPFile, mtpFile)
+	got, ok = ResidentBytes(m)
+	if want := int64(300+12_345+20) + 2000e6 + defaultMLXCacheMB<<20; !ok || got != want {
+		t.Fatalf("MTP_FILE replacement: ResidentBytes = %d, %v; want %d", got, ok, want)
+	}
+	// OLLAMA_QWEN4_MTP_FILE=off keeps manifest mtp.* bytes.
+	t.Setenv(envMTPFile, "off")
+	got, ok = ResidentBytes(m)
+	if want := int64(300+50_000+20) + 2000e6 + defaultMLXCacheMB<<20; !ok || got != want {
+		t.Fatalf("MTP_FILE=off: ResidentBytes = %d, %v; want %d", got, ok, want)
 	}
 }

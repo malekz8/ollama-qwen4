@@ -30,7 +30,6 @@ import (
 	"github.com/ollama/ollama/manifest"
 	"github.com/ollama/ollama/ml"
 	"github.com/ollama/ollama/mlx"
-	"github.com/ollama/ollama/mlxrunner/model/inkling2"
 	"github.com/ollama/ollama/mlxrunner/model/qwen4_exp"
 	"github.com/ollama/ollama/types/model"
 )
@@ -44,6 +43,7 @@ type Client struct {
 	numCtxAuto          bool
 	memory              atomic.Uint64
 	embeddingDimensions atomic.Value // []int
+	adapters            atomic.Value // []api.Qwen4AdapterInfo
 	done                chan struct{}
 	doneErr             error // valid after done is closed
 	client              *http.Client
@@ -78,11 +78,7 @@ func NewClient(modelName string, softContextLength int, numCtxAuto bool) (*Clien
 	for _, layer := range modelManifest.TensorLayers() {
 		tensorBytes += layer.Size
 	}
-	// Inkling oQ checkpoints with the SSD expert cache keep most expert banks
-	// on disk; count what they hold in memory instead.
-	if resident, ok := inkling2.ResidentBytes(modelManifest); ok {
-		tensorBytes = resident
-	} else if resident, ok := qwen4_exp.ResidentBytes(modelManifest); ok {
+	if resident, ok := qwen4_exp.ResidentBytes(modelManifest); ok {
 		// Qwen 4 with the SSD expert cache: the routed banks stay on disk and
 		// the Engram tables are host-mapped.
 		tensorBytes = resident
@@ -273,6 +269,7 @@ func (c *Client) Completion(ctx context.Context, req llm.CompletionRequest, fn f
 		return api.StatusError{StatusCode: resp.StatusCode, ErrorMessage: strings.TrimSpace(string(respBody))}
 	}
 
+	appliedAdapter := resp.Header.Get("X-Adapter-Applied")
 	scanner := bufio.NewScanner(resp.Body)
 	for scanner.Scan() {
 		var raw CompletionResponse
@@ -295,6 +292,7 @@ func (c *Client) Completion(ctx context.Context, req llm.CompletionRequest, fn f
 			EvalCount:             raw.EvalCount,
 			EvalDuration:          raw.EvalDuration,
 			Logprobs:              raw.Logprobs,
+			AppliedAdapter:        appliedAdapter,
 		}
 
 		fn(cresp)
@@ -596,6 +594,22 @@ type statusResponse struct {
 	// EmbeddingDimensions lists the model's trained matryoshka truncation
 	// sizes, when it declares any.
 	EmbeddingDimensions []int
+	// Adapters lists runtime LoRA adapters loaded on the runner.
+	Adapters []api.Qwen4AdapterInfo
+}
+
+// LoadedAdapters returns the runtime LoRA adapters reported by the runner's
+// last status check, refreshing once if none have been cached yet.
+func (c *Client) LoadedAdapters(ctx context.Context) []api.Qwen4AdapterInfo {
+	if v := c.adapters.Load(); v != nil {
+		return v.([]api.Qwen4AdapterInfo)
+	}
+	if err := c.Ping(ctx); err == nil {
+		if v := c.adapters.Load(); v != nil {
+			return v.([]api.Qwen4AdapterInfo)
+		}
+	}
+	return nil
 }
 
 // EmbeddingDimensions returns the runner's declared matryoshka set, cached
@@ -632,6 +646,11 @@ func (c *Client) Ping(ctx context.Context) error {
 	c.contextLength.Store(int64(c.reportedContextLength(status.ContextLength)))
 	c.memory.Store(status.Memory)
 	c.embeddingDimensions.Store(status.EmbeddingDimensions)
+	adapters := status.Adapters
+	if adapters == nil {
+		adapters = []api.Qwen4AdapterInfo{}
+	}
+	c.adapters.Store(adapters)
 
 	return nil
 }

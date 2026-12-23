@@ -28,8 +28,8 @@ func (p Policy) String() string { return p.Name }
 // model. The budget, the reader count and the MLX cache cap are fixed for a
 // whole run (the RAM gate counts them).
 var policyEnv = []string{
-	envExpertMode, envExpertTau, envThresholdRenorm, envReadChunkKB, envDirectSlots, envOverlap, envSkipDropped,
-	envPrefetch, envPrefetchN, envDraftTau, envDraftRough, envDraftShare, envSlotPlan, envSlotRebalance, envEvict,
+	envExpertMode, envExpertTau, envExactBoundaryLayers, envThresholdRenorm, envReadChunkKB, envDirectSlots, envOverlap, envSkipDropped,
+	envPrefetch, envPrefetchN, envDraftTau, envDraftTauStep, envDraftRough, envDraftShare, envSlotPlan, envSlotRebalance, envEvict,
 }
 
 // ParsePolicy reads terms joined by '+':

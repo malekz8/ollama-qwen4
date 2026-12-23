@@ -1,12 +1,32 @@
 package qwen4_exp
 
 import (
+	"os"
+	"strconv"
+	"strings"
+
 	"github.com/ollama/ollama/mlx"
 	"github.com/ollama/ollama/mlxrunner/batch"
 	"github.com/ollama/ollama/mlxrunner/cache"
 	"github.com/ollama/ollama/mlxrunner/model"
 	"github.com/ollama/ollama/mlxrunner/nn"
 )
+
+const envMaxDraft = "OLLAMA_QWEN4_MAX_DRAFT"
+
+// DraftLimit returns the configured maximum speculative draft depth from
+// OLLAMA_QWEN4_MAX_DRAFT (0 means unbounded).
+func (m *mtpDraft) DraftLimit() int {
+	v := strings.TrimSpace(os.Getenv(envMaxDraft))
+	if v == "" || strings.EqualFold(v, "off") {
+		return 0
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 0 {
+		return 0
+	}
+	return n
+}
 
 type MTPHead struct {
 	EmbeddingNorm *nn.RMSNorm
@@ -61,7 +81,11 @@ func (m *mtpDraft) NewCaches() []cache.Cache {
 	if m.MTP == nil {
 		return nil
 	}
-	return []cache.Cache{cache.NewKVCache(), cache.NewKVCache()}
+	var main cache.Cache = cache.NewKVCache()
+	if m.kvTiers != nil {
+		main = cache.NewTieredKVCache(*m.kvTiers)
+	}
+	return []cache.Cache{main, cache.NewKVCache()}
 }
 
 func (m *mtpDraft) LoadWeights(map[string]*mlx.Array) error { return nil }
@@ -90,6 +114,10 @@ func (m *mtpDraft) Forward(b *batch.Batch, _, draftCaches []cache.Layer) (hidden
 		mrope = m.Vision.RopePositions(b, L)
 	}
 	ropePositions := canonicalRopePositionRows(b, L, mrope)
+	var ropeCos, ropeSin *mlx.Array
+	if m.Config.RopeDim > 0 {
+		ropeCos, ropeSin = qsaRopeCosSin(m.Config, ropePositions)
+	}
 
 	embedding := m.EmbedTokens.Forward(b.InputIDs)
 	// The reference MTP is text-only: visual information reaches it through
@@ -109,7 +137,7 @@ func (m *mtpDraft) Forward(b *batch.Batch, _, draftCaches []cache.Layer) (hidden
 	if len(draftCaches) > 1 {
 		side = draftCaches[1]
 	}
-	multi := m.MTP.Layer.Forward(backbone, b, main, side, ropePositions, m.Config)
+	multi := m.MTP.Layer.Forward(backbone, b, main, side, ropePositions, ropeCos, ropeSin, m.Config)
 	sample := m.MTP.Mixer.Reduce(multi, m.Config)
 	return sample, multi
 }

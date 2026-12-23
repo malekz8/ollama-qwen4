@@ -29,6 +29,13 @@ func TestEngramHashes(t *testing.T) {
 		if !slices.Equal(values, want) {
 			t.Fatalf("hashes = %v, want %v", values, want)
 		}
+		p.hostMultipliers = arrayInt64s(p.LayerMultipliers)
+		p.hostHeadOffsets = arrayInt64s(p.HeadOffsets)
+		p.hostHeadVocabs = arrayInt64s(p.HeadVocabSizes)
+		cpuVals := p.hashesCPU([]int32{1, 9, 2, 3}, []int64{7, 8}, 1, 4, cfg)
+		if !slices.Equal(cpuVals, want) {
+			t.Fatalf("hashesCPU = %v, want %v", cpuVals, want)
+		}
 	})
 }
 

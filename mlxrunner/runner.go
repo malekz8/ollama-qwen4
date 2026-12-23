@@ -20,6 +20,7 @@ import (
 	"github.com/ollama/ollama/mlxrunner/cache"
 	"github.com/ollama/ollama/mlxrunner/model"
 	_ "github.com/ollama/ollama/mlxrunner/model/architectures"
+	"github.com/ollama/ollama/mlxrunner/model/dflash"
 	"github.com/ollama/ollama/mlxrunner/sample"
 	"github.com/ollama/ollama/mlxrunner/tokenizer"
 )
@@ -118,6 +119,12 @@ type Runner struct {
 	// grammarEngine is the structured-output subsystem; nil when the grammar
 	// library or vocabulary failed to load.
 	grammarEngine *grammarEngine
+	// grammarScratch is built on a side goroutine while tensors and the
+	// expert cache load; grammarDone closes when it finishes. Both nil when
+	// no background build is running.
+	grammarScratch      *grammarEngine
+	grammarScratchWidth int
+	grammarDone         chan struct{}
 	// spec is the speculative-decoding subsystem. Nil when the model ships no
 	// draft head.
 	spec *speculation
@@ -153,6 +160,7 @@ func (r *Runner) loadModel(modelName string) (weights []*mlx.Array, err error) {
 			err = e
 			return nil
 		}
+		r.launchGrammar(m)
 
 		var skippedTensors []string
 		if s, ok := m.(model.SkippedTensorsModel); ok {
@@ -186,6 +194,11 @@ func (r *Runner) loadModel(modelName string) (weights []*mlx.Array, err error) {
 		}
 		if draft != nil {
 			if err = draft.LoadWeights(tensors); err != nil {
+				return nil
+			}
+			draftModel = draft
+		} else if dfDir := dflash.DirFromEnv(); dfDir != "" {
+			if draft, err = dflash.LoadFromDir(dfDir, m); err != nil {
 				return nil
 			}
 			draftModel = draft
@@ -233,6 +246,9 @@ func (r *Runner) loadModel(modelName string) (weights []*mlx.Array, err error) {
 		if tb, ok := m.(interface{ ThinkBias() *sample.ThinkBias }); ok {
 			r.Sampler.SetThinkBias(tb.ThinkBias())
 		}
+		if dry, ok := m.(interface{ DRYConfig() *sample.DRYConfig }); ok {
+			r.Sampler.SetDRY(dry.DRYConfig())
+		}
 		r.spec = newSlotSpeculation(r, pipelineSlot, draftModel, caches, draftCaches)
 		var capacity int
 		if r.parallel <= 0 && mlx.MetalIsAvailable() {
@@ -240,16 +256,83 @@ func (r *Runner) loadModel(modelName string) (weights []*mlx.Array, err error) {
 		}
 		width, fullContextBytes := modelShapes(m, draftModel, capacity)
 		r.fullContextBytes = fullContextBytes
-		r.grammarEngine = newGrammarEngine(width, r.Tokenizer)
+		r.grammarEngine = r.finishGrammar(width)
 
 		return w
 	})
 	return weights, err
 }
 
+// launchGrammar starts building the xgrammar compiler on a side goroutine,
+// overlapped with the tensor and expert-cache load that follows. The
+// candidate width is the tokenizer vocabulary, known as soon as the model
+// object exists; finishGrammar adopts the result only if it matches the
+// measured logits width. Scorer, embedding and tokenizer-less speech models
+// never build one, matching the checks at the end of loadModel.
+func (r *Runner) launchGrammar(m model.Model) {
+	tok := m.Tokenizer()
+	if tok == nil {
+		return
+	}
+	if _, ok := m.(model.Scorer); ok {
+		return
+	}
+	if _, ok := m.(interface{ EmbeddingDim() int }); ok {
+		return
+	}
+	if r.grammarDone != nil { // a previous failed load left one running
+		<-r.grammarDone
+		r.grammarDone = nil
+		if r.grammarScratch != nil {
+			r.grammarScratch.close()
+			r.grammarScratch = nil
+		}
+	}
+	width := tok.VocabSize()
+	if width <= 1 {
+		return
+	}
+	r.grammarScratchWidth = width
+	r.grammarDone = make(chan struct{})
+	done := r.grammarDone
+	go func() {
+		r.grammarScratch = buildGrammarEngine(width, tok)
+		close(done)
+	}()
+}
+
+// finishGrammar adopts the background-built compiler when its candidate
+// width matches the measured logits width; otherwise (or when nothing was
+// launched) it builds synchronously as before.
+func (r *Runner) finishGrammar(width int) *grammarEngine {
+	if r.grammarDone == nil {
+		return newGrammarEngine(width, r.Tokenizer)
+	}
+	<-r.grammarDone
+	r.grammarDone = nil
+	scratch := r.grammarScratch
+	r.grammarScratch = nil
+	if scratch != nil && r.grammarScratchWidth == width {
+		scratch.initMask(width)
+		return scratch
+	}
+	if scratch != nil {
+		scratch.close()
+	}
+	return newGrammarEngine(width, r.Tokenizer)
+}
+
 func (r *Runner) Close() {
 	r.cache.close()
 	r.cache = nil
+	if r.grammarDone != nil {
+		<-r.grammarDone
+		r.grammarDone = nil
+		if r.grammarScratch != nil {
+			r.grammarScratch.close()
+			r.grammarScratch = nil
+		}
+	}
 	if r.grammarEngine != nil {
 		r.grammarEngine.close()
 		r.grammarEngine = nil

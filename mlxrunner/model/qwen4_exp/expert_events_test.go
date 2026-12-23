@@ -49,6 +49,9 @@ func TestExpertEventsBitIdentical(t *testing.T) {
 		if resp.Layers != tinyLayers || resp.Experts != tinyExperts || resp.TopK != tinyTopK || len(resp.Plan) != tinyLayers {
 			t.Fatalf("shape %d layers %d experts top-%d plan %d", resp.Layers, resp.Experts, resp.TopK, len(resp.Plan))
 		}
+		if resp.SlotBytes <= 0 || resp.SlotMB <= 0 {
+			t.Fatalf("missing top-level slot_bytes/slot_mb: bytes=%d mb=%g", resp.SlotBytes, resp.SlotMB)
+		}
 		decodeForwards := 0
 		for _, rows := range tinySteps {
 			if rows <= eventDecodeTokens {

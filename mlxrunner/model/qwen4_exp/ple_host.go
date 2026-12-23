@@ -67,6 +67,9 @@ func (m *Model) SkippedTensorNames() []string {
 	if m.ssdEmbed != nil {
 		names = append(names, m.ssdEmbed.names...)
 	}
+	if len(m.skippedMTP) > 0 {
+		names = append(names, m.skippedMTP...)
+	}
 	return names
 }
 
@@ -343,6 +346,10 @@ func (t *hostPLETable) lookup(globalIDs *mlx.Array) *mlx.Array {
 	idStart := time.Now()
 	ids := globalIDs.AsType(mlx.DTypeInt32).Ints()
 	pleIDTime.Add(int64(time.Since(idStart)))
+	return t.lookupIDs(ids, shape)
+}
+
+func (t *hostPLETable) lookupIDs(ids []int32, shape []int) *mlx.Array {
 	defer func(start time.Time) { pleLookupTime.Add(int64(time.Since(start))) }(time.Now())
 	order := make([]int, len(ids))
 	for i, id := range ids {

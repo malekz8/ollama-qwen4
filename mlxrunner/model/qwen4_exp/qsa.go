@@ -16,8 +16,11 @@ type fullAttention struct {
 	KProj nn.LinearLayer
 	VProj nn.LinearLayer
 	OProj nn.LinearLayer
-	QNorm *nn.RMSNorm
-	KNorm *nn.RMSNorm
+	// InProj merges QProj, KProj, VProj (and Indexer.QKProj when quantization
+	// matches) into one quantized matmul for small decode/verify batches.
+	InProj *MergedLinear
+	QNorm  *nn.RMSNorm
+	KNorm  *nn.RMSNorm
 
 	Indexer *attentionIndexer
 
@@ -61,14 +64,31 @@ func loadFullAttention(linears model.LinearFactory, tensors map[string]*mlx.Arra
 		return nil, err
 	}
 	a.Indexer = idx
+	if m := mergeLinears(a.QProj, a.KProj, a.VProj, idx.QKProj); m != nil {
+		a.InProj = m
+		a.QProj, a.KProj, a.VProj, idx.QKProj = m.Parts[0], m.Parts[1], m.Parts[2], m.Parts[3]
+	} else if m := mergeLinears(a.QProj, a.KProj, a.VProj); m != nil {
+		a.InProj = m
+		a.QProj, a.KProj, a.VProj = m.Parts[0], m.Parts[1], m.Parts[2]
+	}
 	return a, nil
 }
 
-func (a *fullAttention) Forward(x *mlx.Array, b *batch.Batch, c, side cache.Layer, ropePositions *mlx.Array, cfg *Config) *mlx.Array {
+func (a *fullAttention) Forward(x *mlx.Array, b *batch.Batch, c, side cache.Layer, ropePositions, cos, sin *mlx.Array, cfg *Config) *mlx.Array {
 	dims := x.Dims()
 	B, L := int32(dims[0]), int32(dims[1])
 
-	qOut, kOut, vOut := a.LoRA.applyInputs(x, a.QProj.Forward(x), a.KProj.Forward(x), a.VProj.Forward(x), b)
+	var qRaw, kRaw, vRaw, idxProj *mlx.Array
+	if a.InProj != nil && fuseKernels && int(B*L) <= mergedRowsMax {
+		parts := a.InProj.forward(x)
+		qRaw, kRaw, vRaw = parts[0], parts[1], parts[2]
+		if len(parts) == 4 {
+			idxProj = parts[3]
+		}
+	} else {
+		qRaw, kRaw, vRaw = a.QProj.Forward(x), a.KProj.Forward(x), a.VProj.Forward(x)
+	}
+	qOut, kOut, vOut := a.LoRA.applyInputs(x, qRaw, kRaw, vRaw, b)
 	qg := mlx.Reshape(qOut, B, L, cfg.NumAttentionHeads, cfg.HeadDim*2)
 	q := qg.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(), mlx.Slice(0, int(cfg.HeadDim)))
 	gate := qg.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(), mlx.Slice(int(cfg.HeadDim), mlx.End))
@@ -81,15 +101,35 @@ func (a *fullAttention) Forward(x *mlx.Array, b *batch.Batch, c, side cache.Laye
 	q = mlx.Transpose(q, 0, 2, 1, 3)
 	k = mlx.Transpose(k, 0, 2, 1, 3)
 	v = mlx.Transpose(v, 0, 2, 1, 3)
-	cos, sin := qsaRopeCosSin(cfg, ropePositions)
+	if cos == nil || sin == nil {
+		cos, sin = qsaRopeCosSin(cfg, ropePositions)
+	}
 	q = applyQwenRoPE(q, cos, sin, cfg.RopeDim)
 	k = applyQwenRoPE(k, cos, sin, cfg.RopeDim)
 
-	indexQ, rawIndexK := a.Indexer.Forward(x, cos, sin, cfg)
+	// Skip indexQ norm/transpose/RoPE whenever all sequences in the batch fit
+	// within IndexerBudget (attend runs dense SDPA and never reads indexQ).
+	needIndexQ := false
+	if c != nil {
+		maxKeyLen := L
+		for _, offset := range b.SeqOffsets {
+			maxKeyLen = max(maxKeyLen, offset+L)
+		}
+		needIndexQ = maxKeyLen > cfg.IndexerBudget
+	}
+	indexQ, rawIndexK := a.Indexer.forwardWithProj(x, idxProj, cos, sin, cfg, needIndexQ)
 
 	var mainHistory, indexHistory *nn.KVHistory
+	var tiered *cache.TieredKVCache
 	if c != nil {
-		mainHistory = c.(cache.Attention).Update(b, k, v)
+		if tc, ok := c.(*cache.TieredKVCache); ok && needIndexQ {
+			// Avoid eagerly dequantizing the entire 16K-64K KV history when
+			// QSA sparse attention will only attend to 2,048 selected tokens.
+			tc.UpdateNoHistory(b, k, v)
+			tiered = tc
+		} else {
+			mainHistory = c.(cache.Attention).Update(b, k, v)
+		}
 		if side == nil {
 			panic("QSA side cache is missing")
 		}
@@ -97,11 +137,11 @@ func (a *fullAttention) Forward(x *mlx.Array, b *batch.Batch, c, side cache.Laye
 	}
 
 	var out *mlx.Array
-	if mainHistory == nil {
+	if mainHistory == nil && tiered == nil {
 		out = nn.ScaledDotProductAttention(b, q, cfg.Scale,
 			nn.WithKV(k, v, b.SeqQueryLens), nn.WithMask(nn.CausalMask()))
 	} else {
-		out = a.attend(b, q, indexQ, mainHistory, indexHistory, cfg)
+		out = a.attendTiered(b, q, indexQ, mainHistory, tiered, indexHistory, cfg)
 	}
 	out = mlx.Reshape(mlx.Transpose(out, 0, 2, 1, 3), B, L, cfg.NumAttentionHeads*cfg.HeadDim)
 	out = mlx.Mul(out, mlx.Sigmoid(gate))
@@ -111,39 +151,63 @@ func (a *fullAttention) Forward(x *mlx.Array, b *batch.Batch, c, side cache.Laye
 // attend uses each request's own sparse-selection budget and history length.
 // The projections remain batched; attention does not pad or copy KV histories.
 func (a *fullAttention) attend(b *batch.Batch, q, indexQ *mlx.Array, main, index *nn.KVHistory, cfg *Config) *mlx.Array {
-	if rows := main.Rows(); rows != nil {
-		outputs := make([]*mlx.Array, len(rows))
-		for i, row := range rows {
-			outputs[i] = a.attend(b.Row(i),
-				q.Slice(mlx.Slice(i, i+1), mlx.Slice(), mlx.Slice(), mlx.Slice()),
-				indexQ.Slice(mlx.Slice(i, i+1), mlx.Slice(), mlx.Slice(), mlx.Slice()),
-				row, index.Rows()[i], cfg)
+	return a.attendTiered(b, q, indexQ, main, nil, index, cfg)
+}
+
+func (a *fullAttention) attendTiered(b *batch.Batch, q, indexQ *mlx.Array, main *nn.KVHistory, tiered *cache.TieredKVCache, index *nn.KVHistory, cfg *Config) *mlx.Array {
+	if main != nil {
+		if rows := main.Rows(); rows != nil {
+			outputs := make([]*mlx.Array, len(rows))
+			for i, row := range rows {
+				outputs[i] = a.attendTiered(b.Row(i),
+					q.Slice(mlx.Slice(i, i+1), mlx.Slice(), mlx.Slice(), mlx.Slice()),
+					indexQ.Slice(mlx.Slice(i, i+1), mlx.Slice(), mlx.Slice(), mlx.Slice()),
+					row, nil, index.Rows()[i], cfg)
+			}
+			return mlx.Concatenate(outputs, 0)
 		}
-		return mlx.Concatenate(outputs, 0)
 	}
 	keyLength := int32(q.Dim(2))
 	for _, offset := range b.SeqOffsets {
 		keyLength = max(keyLength, offset+int32(q.Dim(2)))
 	}
 	if keyLength <= cfg.IndexerBudget {
+		if main == nil && tiered != nil {
+			main = tiered.View(b)
+		}
 		return nn.ScaledDotProductAttention(b, q, cfg.Scale, nn.WithKVHistory(main), nn.WithMask(nn.CausalMask()))
 	}
 	compressed := qsaCompressedKeys(index.K(), index.V(), a.Indexer, cfg)
 	scores := mlx.Matmul(indexQ.AsType(mlx.DTypeFloat32), mlx.Transpose(compressed.AsType(mlx.DTypeFloat32), 0, 1, 3, 2))
 	scores = mlx.DivScalar(mlx.Sum(mlx.ReLU(scores), 1, false), float32(math.Sqrt(float64(cfg.IndexerHeadDim))))
 	blocks, queryEnds := qsaLogicalBlocks(scores, b, keyLength, cfg)
+	if tiered != nil {
+		if out, ok := tiered.SparseAttendBlocks(q, blocks, queryEnds, b.SeqOffsets, int(cfg.IndexerCompressRatio), cfg.Scale, false); ok {
+			return out
+		}
+		main = tiered.View(b)
+	}
 	return qsaSparseAttention(q, main, blocks, queryEnds, cfg)
 }
 
 func (a *attentionIndexer) Forward(x, cos, sin *mlx.Array, cfg *Config) (*mlx.Array, *mlx.Array) {
+	return a.forwardWithProj(x, nil, cos, sin, cfg, true)
+}
+
+func (a *attentionIndexer) forwardWithProj(x, projected, cos, sin *mlx.Array, cfg *Config, needQ bool) (*mlx.Array, *mlx.Array) {
 	B, L := int32(x.Dim(0)), int32(x.Dim(1))
-	projected := a.QKProj.Forward(x)
+	if projected == nil {
+		projected = a.QKProj.Forward(x)
+	}
 	split := int(cfg.IndexerNumHeads * cfg.IndexerHeadDim)
-	q := projected.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(0, split))
+	var q *mlx.Array
+	if needQ {
+		q = projected.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(0, split))
+		q = mlx.Reshape(q, B, L, cfg.IndexerNumHeads, cfg.IndexerHeadDim)
+		q = a.QNorm.Forward(q, cfg.RMSNormEps)
+		q = applyQwenRoPE(mlx.Transpose(q, 0, 2, 1, 3), cos, sin, cfg.RopeDim)
+	}
 	k := projected.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(split, int((cfg.IndexerNumHeads+cfg.IndexerKVHeads)*cfg.IndexerHeadDim)))
-	q = mlx.Reshape(q, B, L, cfg.IndexerNumHeads, cfg.IndexerHeadDim)
-	q = a.QNorm.Forward(q, cfg.RMSNormEps)
-	q = applyQwenRoPE(mlx.Transpose(q, 0, 2, 1, 3), cos, sin, cfg.RopeDim)
 	// Keys must stay raw in the cache: compression averages in FP32 before
 	// normalization and applies RoPE at each complete block's first position.
 	k = mlx.Transpose(mlx.Reshape(k, B, L, cfg.IndexerKVHeads, cfg.IndexerHeadDim), 0, 2, 1, 3)
@@ -204,9 +268,15 @@ func applyQwenRoPE(x, cos, sin *mlx.Array, ropeDim int32) *mlx.Array {
 	left := rot.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(), mlx.Slice(0, half))
 	right := rot.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(), mlx.Slice(half, mlx.End))
 	rotated := mlx.Concatenate([]*mlx.Array{mlx.Neg(right), left}, -1)
+	if cos.DType() != x.DType() {
+		cos = cos.AsType(x.DType())
+	}
+	if sin.DType() != x.DType() {
+		sin = sin.AsType(x.DType())
+	}
 	out := mlx.Add(
-		mlx.Mul(rot, cos.AsType(x.DType())),
-		mlx.Mul(rotated, sin.AsType(x.DType())),
+		mlx.Mul(rot, cos),
+		mlx.Mul(rotated, sin),
 	)
 	if ropeDim == headDim {
 		return out

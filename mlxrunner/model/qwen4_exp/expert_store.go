@@ -101,7 +101,9 @@ type expertStore struct {
 	qmu        sync.Mutex
 	qcond      *sync.Cond
 	high       []expertReadJob
+	highBuf    []expertReadJob // backing slice reused when high drains
 	low        []*expertLowJob
+	lowBuf     []*expertLowJob // backing slice reused when low drains
 	lowRunning int
 	lowMax     int
 	closed     bool
@@ -337,7 +339,7 @@ func (s *expertStore) startReaders(readers int) {
 	readers = max(1, readers)
 	s.qcond = sync.NewCond(&s.qmu)
 	if readers >= 8 {
-		s.lowMax = min(6, readers-2)
+		s.lowMax = min(12, readers-2)
 	} else {
 		s.lowMax = max(1, min(3, readers-1))
 	}
@@ -358,6 +360,9 @@ func (s *expertStore) worker() {
 			job := s.high[0]
 			s.high[0] = expertReadJob{}
 			s.high = s.high[1:]
+			if len(s.high) == 0 {
+				s.high = s.highBuf[:0]
+			}
 			s.qmu.Unlock()
 			if job.chunk != nil {
 				s.readChunk(job)
@@ -373,6 +378,9 @@ func (s *expertStore) worker() {
 		job := s.low[0]
 		s.low[0] = nil
 		s.low = s.low[1:]
+		if len(s.low) == 0 {
+			s.low = s.lowBuf[:0]
+		}
 		s.lowRunning++
 		s.qmu.Unlock()
 		if job.start() {
@@ -415,9 +423,14 @@ var errStoreClosed = errors.New("Qwen expert store is closed")
 
 // submit queues an on-demand read; done runs on a reader goroutine.
 func (s *expertStore) submit(layer, expert int, dst [expertParts][]byte, done func(error)) {
+	s.qmu.Lock()
+	if s.closed {
+		s.qmu.Unlock()
+		done(errStoreClosed)
+		return
+	}
 	var chunks [][]expertSegment
 	if s.chunkBytes > 0 {
-		s.qmu.Lock()
 		if s.chunkCacheFor != s.chunkBytes || len(s.precompChunks) != len(s.layers) {
 			s.precompChunks = make([][][]expertSegment, len(s.layers))
 			for l := range s.layers {
@@ -426,16 +439,12 @@ func (s *expertStore) submit(layer, expert int, dst [expertParts][]byte, done fu
 			s.chunkCacheFor = s.chunkBytes
 		}
 		chunks = s.precompChunks[layer]
-		s.qmu.Unlock()
-	}
-	s.qmu.Lock()
-	if s.closed {
-		s.qmu.Unlock()
-		done(errStoreClosed)
-		return
 	}
 	if len(chunks) < 2 {
 		s.high = append(s.high, expertReadJob{layer: layer, expert: expert, dst: dst, done: done})
+		if cap(s.high) > cap(s.highBuf) {
+			s.highBuf = s.high[:0]
+		}
 		s.qmu.Unlock()
 		s.qcond.Signal()
 		return
@@ -444,6 +453,9 @@ func (s *expertStore) submit(layer, expert int, dst [expertParts][]byte, done fu
 	g.left.Store(int32(len(chunks)))
 	for _, segs := range chunks {
 		s.high = append(s.high, expertReadJob{layer: layer, expert: expert, dst: dst, chunk: &expertChunk{segments: segs, group: g}})
+	}
+	if cap(s.high) > cap(s.highBuf) {
+		s.highBuf = s.high[:0]
 	}
 	s.qmu.Unlock()
 	s.qcond.Broadcast()
@@ -517,6 +529,9 @@ func (s *expertStore) submitLow(job *expertLowJob) {
 		return
 	}
 	s.low = append(s.low, job)
+	if cap(s.low) > cap(s.lowBuf) {
+		s.lowBuf = s.low[:0]
+	}
 	s.qmu.Unlock()
 	s.qcond.Signal()
 }

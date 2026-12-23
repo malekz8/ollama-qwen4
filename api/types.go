@@ -740,6 +740,10 @@ type Options struct {
 	// (Inkling-2: OLLAMA_INKLING_LORA=name=path) to apply to this request.
 	// Empty runs the published weights alone.
 	Adapter string `json:"adapter,omitempty"`
+
+	// ThinkBias overrides the server's think-only hesitation bias for this
+	// request when explicitly set to false.
+	ThinkBias *bool `json:"think_bias,omitempty"`
 }
 
 // Runner options which must be set when the model is loaded into memory

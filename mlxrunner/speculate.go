@@ -504,6 +504,7 @@ func (r *Runner) acceptDrafts(rounds []draftRound) []draftOutcome {
 	type verification struct {
 		acceptedMask, residualTokens, bonusToken *mlx.Array
 		draftIDs                                 []int32
+		rowKLs                                   []float64
 		constrained                              bool
 	}
 	verified := make([]verification, len(rounds))
@@ -562,13 +563,23 @@ func (r *Runner) acceptDrafts(rounds []draftRound) []draftOutcome {
 			slot := round.s.spec.slotID
 			targetDist := r.Sampler.Distribution(slot, rowLogits, round.candidates.tokens)
 			draftDist := round.candidates.dist
-			v.acceptedMask = r.sampleAcceptedMask(slot, targetDist.SliceRows(0, draftCount), draftDist, round.candidates.tokens)
+			targetVerify := targetDist.SliceRows(0, draftCount)
 			if !v.constrained {
-				if lenient := r.lenientMask(slot, rowLogits, round.candidates.tokens, draftCount); lenient != nil {
-					v.acceptedMask = mlx.Maximum(v.acceptedMask, lenient.Reshape(v.acceptedMask.Dims()...))
+				if acceptP, residDist, rowKLs, ok := r.kktSpeculative(round.s, targetVerify, draftDist, v.draftIDs); ok {
+					v.acceptedMask = r.Sampler.Bernoulli(slot, acceptP).AsType(mlx.DTypeInt32)
+					v.residualTokens = r.Sampler.SampleDistribution(slot, residDist)
+					v.rowKLs = rowKLs
 				}
 			}
-			v.residualTokens = r.Sampler.SampleDistribution(slot, targetDist.SliceRows(0, draftCount).ResidualAgainst(draftDist))
+			if v.acceptedMask == nil {
+				v.acceptedMask = r.sampleAcceptedMask(slot, targetVerify, draftDist, round.candidates.tokens)
+				if !v.constrained {
+					if lenient := r.lenientMask(slot, rowLogits, round.candidates.tokens, draftCount); lenient != nil {
+						v.acceptedMask = mlx.Maximum(v.acceptedMask, lenient.Reshape(v.acceptedMask.Dims()...))
+					}
+				}
+				v.residualTokens = r.Sampler.SampleDistribution(slot, targetVerify.ResidualAgainst(draftDist))
+			}
 			v.bonusToken = r.sampleTokenAt(slot, targetDist, draftCount)
 			arrays = append(arrays, v.acceptedMask, v.residualTokens, v.bonusToken)
 		}
@@ -635,9 +646,38 @@ func (r *Runner) acceptDrafts(rounds []draftRound) []draftOutcome {
 				continue
 			}
 		}
+		if len(v.rowKLs) > 0 {
+			used := min(out.accepted+1, len(v.rowKLs))
+			var roundKL float64
+			for j := range used {
+				roundKL += v.rowKLs[j]
+			}
+			emitted := max(1, len(commitIDs))
+			round.s.stats.kktKLSum += roundKL
+			round.s.stats.kktKLTokens += emitted
+			if tm, ok := r.Model.(interface{ SpecKLTarget() float64 }); ok {
+				if target := tm.SpecKLTarget(); target > 0 && round.s.stats.kktMuCur > 0 {
+					rKL := roundKL / float64(emitted)
+					ema := 0.90*round.s.stats.kktKLEMA + 0.10*rKL
+					round.s.stats.kktKLEMA = ema
+					meanKL := round.s.stats.kktKLSum / float64(round.s.stats.kktKLTokens)
+					mu := round.s.stats.kktMuCur
+					switch {
+					case meanKL > target*1.12 || ema > target*1.10:
+						mu *= 1.15
+					case ema > target:
+						mu *= 1.05
+					case ema < target*0.80 && meanKL < target*0.95:
+						mu *= 0.93
+					}
+					round.s.stats.kktMuCur = min(6.0, max(0.25, mu))
+				}
+			}
+		}
 		before := int(offsets[i])
 		committed[i] = true
 		commitSpeculation(round.s.spec.targets, keep, draftCount, before+1)
+		cache.RecordSpeculation(round.s.spec.targets, before+1, keep, !done, !done && !capped && out.accepted < draftCount)
 		*round.position = before + 1 + keep
 		runIDs := append([]int32{round.current.Token.Int()}, commitIDs[:keep]...)
 		features := auxHiddenSeq.Slice(mlx.Slice(), mlx.Slice(0, len(runIDs)), mlx.Slice())

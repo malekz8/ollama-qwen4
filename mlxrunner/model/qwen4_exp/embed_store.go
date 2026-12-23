@@ -101,6 +101,10 @@ func openSSDEmbedding(vocab, hidden int, blobs map[string]string) (*ssdEmbedding
 	if err != nil {
 		return nil, err
 	}
+	if err := disableFileCache(f); err != nil {
+		f.Close()
+		return nil, fmt.Errorf("disable file cache for %s: %w", path, err)
+	}
 	e := &ssdEmbedding{vocab: vocab, file: f, names: names, rows: map[int32]*list.Element{}}
 	for i, name := range names {
 		td, err := h.GetTensor(name)
@@ -165,6 +169,22 @@ func (e *ssdEmbedding) row(id int32) ([3][]byte, error) {
 func (e *ssdEmbedding) Forward(indices *mlx.Array) *mlx.Array {
 	shape := indices.Dims()
 	ids := indices.AsType(mlx.DTypeInt32).Ints()
+	if len(ids) == 1 {
+		r, err := e.row(ids[0])
+		if err != nil {
+			panic(err)
+		}
+		mkShape := func(cols int) []int {
+			out := make([]int, len(shape)+1)
+			copy(out, shape)
+			out[len(shape)] = cols
+			return out
+		}
+		weight := mlx.FromBytes(r[0], e.parts[0].dtype, mkShape(e.parts[0].cols)...)
+		scales := mlx.FromBytes(r[1], e.parts[1].dtype, mkShape(e.parts[1].cols)...)
+		biases := mlx.FromBytes(r[2], e.parts[2].dtype, mkShape(e.parts[2].cols)...)
+		return mlx.Dequantize(weight, scales, biases, e.groupSize, e.bits, "affine", nil)
+	}
 	local := make([]int32, len(ids))
 	slot := map[int32]int32{}
 	var unique []int32

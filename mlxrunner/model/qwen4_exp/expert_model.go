@@ -12,7 +12,7 @@ import (
 // banks unless OLLAMA_QWEN4_EXPERT_MODE=resident. The MTP head's experts are
 // not cached: they load with the other weights.
 func (m *Model) openModelExperts(root *model.Root) error {
-	cfg, enabled, err := loadExpertCacheConfig()
+	cfg, enabled, err := loadExpertCacheConfigForLoad()
 	if err != nil || !enabled {
 		return err
 	}
@@ -78,8 +78,9 @@ func (m *Model) LogRequestStats() {
 	m.writeMTPRouteStats()
 }
 
-// Close waits for the expert cache's reads and closes its blob files (the
-// runner calls it on shutdown, after the weights are freed).
+// Close waits for the expert cache's reads and closes its blob files and
+// host-mapped PLE tables (the runner calls it on shutdown, after the weights
+// are freed).
 func (m *Model) Close() {
 	if m.experts != nil {
 		slog.Info("Qwen expert cache totals", "stats", m.experts.Stats())
@@ -88,4 +89,12 @@ func (m *Model) Close() {
 	if m.ssdEmbed != nil {
 		m.ssdEmbed.Close()
 	}
+	if len(m.hostPLE) > 0 {
+		closeHostPLETables(m.hostPLE)
+		m.hostPLE = nil
+	}
+	for _, f := range m.loraFiles {
+		_ = f.Close()
+	}
+	m.loraFiles = nil
 }

@@ -25,8 +25,6 @@ type hyperConnection struct {
 	// CountBF16 is the stream count as a BF16 scalar, made once at load
 	// instead of a cast kernel per call (nil: cast per call).
 	CountBF16 *mlx.Array
-	// InvCount is 1/HCCount as FP32 scalar for fused Metal HC kernels.
-	InvCount *mlx.Array
 	// Eps is the norm epsilon as an array, made once at load.
 	Eps *mlx.Array
 }
@@ -42,9 +40,8 @@ func (h *hyperConnection) count(dtype mlx.DType, cfg *Config) *mlx.Array {
 // hoistConstants makes the per-call scalars once.
 func (h *hyperConnection) hoistConstants(cfg *Config) {
 	h.CountBF16 = mlx.NewScalarArray(float32(cfg.HCCount)).AsType(mlx.DTypeBFloat16)
-	h.InvCount = mlx.NewScalarArray(float32(1.0 / float64(cfg.HCCount)))
 	h.Eps = mlx.NewScalarArray(cfg.RMSNormEps)
-	mlx.Eval(h.CountBF16, h.InvCount, h.Eps)
+	mlx.Eval(h.CountBF16, h.Eps)
 }
 
 type hyperConnectionState struct {
@@ -177,8 +174,8 @@ func (h *hyperConnection) Prepare(residual *mlx.Array, cfg *Config) (*mlx.Array,
 	mix = mlx.Reshape(mix, B, L, cfg.HCCount, cfg.HiddenSize)
 	streams := mlx.Reshape(normed, B, L, cfg.HCCount, cfg.HiddenSize)
 	var branch *mlx.Array
-	if hcMetalKernels && fuseKernels && h.InvCount != nil {
-		branch = mlx.Qwen4HCMix(streams, mix, h.InvCount)
+	if hcMetalKernels && fuseKernels {
+		branch = mlx.Qwen4HCMix(streams, mix)
 	}
 	if branch == nil {
 		branch = hyperConnectionMix(streams, mix, h.count(streams.DType(), cfg))
@@ -198,8 +195,8 @@ func (h *hyperConnection) Inject(state hyperConnectionState, branch *mlx.Array, 
 	}
 	residual := mlx.Reshape(state.residual, B, L, cfg.HCCount, cfg.HiddenSize)
 	var out *mlx.Array
-	if hcMetalKernels && fuseKernels && h.InvCount != nil {
-		out = mlx.Qwen4HCInject(residual, branch, logits, h.InvCount)
+	if hcMetalKernels && fuseKernels {
+		out = mlx.Qwen4HCInject(residual, branch, logits)
 	}
 	if out == nil {
 		out = hyperConnectionInject(residual, branch, logits, h.count(logits.DType(), cfg))[0]

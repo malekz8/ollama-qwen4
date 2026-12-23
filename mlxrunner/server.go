@@ -107,6 +107,9 @@ func Execute(args []string) error {
 		if em, ok := runner.Model.(interface{ EmbeddingDimensions() []int }); ok {
 			resp.EmbeddingDimensions = em.EmbeddingDimensions()
 		}
+		if am, ok := runner.Model.(interface{ Adapters() []api.Qwen4AdapterInfo }); ok {
+			resp.Adapters = am.Adapters()
+		}
 		if err := json.NewEncoder(w).Encode(resp); err != nil {
 			slog.Error("Failed to encode response", "error", err)
 			http.Error(w, "Internal Server Error", http.StatusInternalServerError)
@@ -114,10 +117,9 @@ func Execute(args []string) error {
 		}
 	})
 
-	// The Inkling expert event feed (EXPERT-EVENTS.md). The model goroutine
-	// commits records under the feed's own lock, so this does not wait for
-	// the MLX thread.
-	mux.HandleFunc("GET /v1/inkling/experts", func(w http.ResponseWriter, r *http.Request) {
+	// Expert event feed (EXPERT-EVENTS.md). The model goroutine commits
+	// records under the feed's own lock, so this does not wait for the MLX thread.
+	expertEventsHandler := func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		resp := api.InklingExpertsResponse{}
 		feed, ok := runner.Model.(interface {
@@ -130,13 +132,15 @@ func Execute(args []string) error {
 			since, _ := strconv.ParseUint(q.Get("since"), 10, 64)
 			limit, _ := strconv.Atoi(q.Get("limit"))
 			if resp, ok = feed.ExpertEvents(since, limit, q.Get("resident") != "0"); !ok {
-				resp = api.InklingExpertsResponse{Note: "no SSD expert cache, or OLLAMA_INKLING_EXPERT_EVENTS=0"}
+				resp = api.InklingExpertsResponse{Note: "no SSD expert cache, or OLLAMA_QWEN4_EXPERT_EVENTS=0"}
 			}
 		}
 		if err := json.NewEncoder(w).Encode(resp); err != nil {
 			slog.Error("Failed to encode response", "error", err)
 		}
-	})
+	}
+	mux.HandleFunc("GET /v1/qwen4/experts", expertEventsHandler)
+	mux.HandleFunc("GET /v1/inkling/experts", expertEventsHandler)
 
 	mux.HandleFunc("/v1/models", func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
@@ -189,6 +193,7 @@ func Execute(args []string) error {
 			UseSeed:          request.Options.Seed >= 0,
 			Logprobs:         request.Logprobs,
 			TopLogprobs:      request.TopLogprobs,
+			DisableThinkBias: request.Options.ThinkBias != nil && !*request.Options.ThinkBias,
 		}
 
 		if err := runner.Prepare(&request); err != nil {
@@ -213,6 +218,11 @@ func Execute(args []string) error {
 		case runner.Requests <- request:
 		}
 
+		appliedAdapter := request.Options.Adapter
+		if appliedAdapter == "" {
+			appliedAdapter = "none"
+		}
+		w.Header().Set("X-Adapter-Applied", appliedAdapter)
 		w.Header().Set("Content-Type", "application/jsonl")
 		w.WriteHeader(http.StatusOK)
 		enc := json.NewEncoder(w)

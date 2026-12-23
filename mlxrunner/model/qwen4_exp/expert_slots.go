@@ -33,6 +33,16 @@ type expertSlots struct {
 	// slice update inside the window where MLX still holds the bank copies
 	// the whole bank.
 	marker *mlx.Array
+
+	// cachedViews memoizes the direct-slot HostView slices (invalidated on
+	// resize), avoiding 6 CGO HostView() calls per visit/prefetch.
+	cachedViews    [expertParts][]byte
+	hasCachedViews bool
+
+	// loraBanks holds paired BF16 routed-expert LoRA slot banks kept in lockstep
+	// with slotExpert; activeLoRA is set for the duration of one forward visit.
+	loraBanks  []*expertLoRA
+	activeLoRA []activeExpertLoRA
 }
 
 func newExpertSlots(c *expertCache, layer, slots int, order []int) *expertSlots {
@@ -73,9 +83,10 @@ func (s *expertSlots) setMarker(out *mlx.Array) {
 
 // waitIdle waits until no queued or running kernel reads the bank.
 func (s *expertSlots) waitIdle() {
-	if !s.idle() {
-		mlx.Eval(s.marker)
+	if s.idle() {
+		return
 	}
+	mlx.Eval(s.marker)
 	mlx.DefaultStream().Synchronize()
 }
 
@@ -105,7 +116,9 @@ type expertVisit struct {
 // segments when they do not fit) and the down projections [rows, topK, H]
 // are returned in routing order with the scores to weight them by (scores
 // with dropped routes zeroed in threshold mode).
-func (s *expertSlots) forward(m *sparseMoE, xFlat, indices, scores *mlx.Array, cfg *Config) (*mlx.Array, *mlx.Array) {
+func (s *expertSlots) forward(m *sparseMoE, xFlat, indices, scores *mlx.Array, activeExp []activeExpertLoRA, cfg *Config) (*mlx.Array, *mlx.Array) {
+	s.activeLoRA = activeExp
+	defer func() { s.activeLoRA = nil }()
 	c := s.cache
 	rows, k := indices.Dim(0), indices.Dim(1)
 	c.countVisit(rows)
@@ -136,6 +149,16 @@ func (s *expertSlots) forward(m *sparseMoE, xFlat, indices, scores *mlx.Array, c
 	misses, dropped := 0, 0
 	var droppedMass float64
 	threshold := c.cfg.Mode == expertModeThreshold
+	// Protect the first N and last N boundary layers (e.g. L0, L1, L38, L39)
+	// on row 0 (real committed tokens) when the model has interior layers left
+	// (2*N < L), while still letting speculative draft rows 1..k use DRAFT_TAU
+	// so verify forwards don't thrash SSD on throwaway draft proposals.
+	boundaryExact := false
+	if b := c.cfg.ExactBoundaryLayers; b > 0 && 2*b < len(c.layers) {
+		if s.layer < b || s.layer >= len(c.layers)-b {
+			boundaryExact = true
+		}
+	}
 	tau := c.cfg.Tau
 	// A verify forward's draft rows reuse what earlier rows read
 	// (expert_draft_rows.go).
@@ -148,6 +171,10 @@ func (s *expertSlots) forward(m *sparseMoE, xFlat, indices, scores *mlx.Array, c
 		base = make([]bool, k)
 	}
 	for row := range rows {
+		rowTau := tau
+		if boundaryExact && (!verify || row == 0) {
+			rowTau = 0
+		}
 		var sum float64
 		for j := range k {
 			sum += float64(w[row*k+j])
@@ -156,15 +183,15 @@ func (s *expertSlots) forward(m *sparseMoE, xFlat, indices, scores *mlx.Array, c
 			p := row*k + j
 			resident[p] = s.expertSlot[ids[p]] >= 0
 			// The weight rule on the token's normalized top-k weights: a
-			// missing expert is read when its weight is >= tau (tau 0 reads
-			// every one; tau >= 1 reads none). Exact keeps every route.
+			// missing expert is read when its weight is >= rowTau (0 reads
+			// every one; >= 1 reads none). Exact keeps every route.
 			norm[j] = float64(w[p]) / max(sum, 1e-30)
-			keep[p] = !threshold || resident[p] || tau <= 0 || (tau < 1 && norm[j] >= tau)
+			keep[p] = !threshold || resident[p] || rowTau <= 0 || (rowTau < 1 && norm[j] >= rowTau)
 		}
 		if verify && row > 0 {
 			r := keep[row*k : (row+1)*k]
 			copy(base, r)
-			c.verify.extra[row] += draftKeep(c.cfg.DraftRows, ids[row*k:(row+1)*k], norm, resident[row*k:(row+1)*k], base, loaded, used, r)
+			c.verify.extra[row] += draftKeep(c.cfg.DraftRows.forRow(row), ids[row*k:(row+1)*k], norm, resident[row*k:(row+1)*k], base, loaded, used, r)
 		}
 		for j := range k {
 			p := row*k + j
@@ -186,9 +213,7 @@ func (s *expertSlots) forward(m *sparseMoE, xFlat, indices, scores *mlx.Array, c
 	c.countRoutes(len(ids), misses)
 	c.countDropped(dropped, droppedMass)
 	if predicted {
-		c.statsMu.Lock()
-		c.stats.PrefetchMisses += uint64(misses)
-		c.statsMu.Unlock()
+		c.fwdStats.PrefetchMisses += uint64(misses)
 	}
 	c.clock++
 
@@ -216,6 +241,9 @@ func (s *expertSlots) forward(m *sparseMoE, xFlat, indices, scores *mlx.Array, c
 			c.hook(expertVisit{layer: s.layer, rows: rows, ids: ids, weights: w, resident: resident, keep: keep, need: need})
 		}
 		c.pf.predict(s, look, rows)
+		// Submit L+1 prefetches immediately so readers pick them up the instant
+		// L's high-priority on-demand chunks drain (high always preempts low).
+		c.pf.flush()
 	}
 	defer func() {
 		if f := c.whileReading; f != nil {
@@ -223,6 +251,13 @@ func (s *expertSlots) forward(m *sparseMoE, xFlat, indices, scores *mlx.Array, c
 			f()
 		}
 	}()
+	// On a cache-hit visit (no on-demand reads), fire L+1 prefetches before
+	// building/queuing L's GPU MoE so SSD I/O overlaps with L's GPU compute.
+	if misses == 0 {
+		f := c.whileReading
+		c.whileReading = nil
+		f()
+	}
 
 	kept := scores
 	if dropped != 0 {
@@ -270,7 +305,7 @@ func (s *expertSlots) run(xFlat *mlx.Array, ids []int32, keep, resident []bool, 
 				out, order := s.routeOutputs(xFlat, ids, all, false)
 				return assembleRoutes([]*mlx.Array{out}, [][]int32{order}, nil, rows, k, xFlat.Dim(1))
 			}
-			return routeDown(s.gateUp, s.down, xFlat, s.slotArray(ids, rows, k, nil), grouped)
+			return routeDownWithLoRA(s.gateUp, s.down, xFlat, s.slotArray(ids, rows, k, nil), grouped, s.activeLoRA)
 		}
 		return s.segmentedRoutes(xFlat, ids, nil, need, grouped)
 	}
@@ -283,7 +318,7 @@ func (s *expertSlots) run(xFlat *mlx.Array, ids []int32, keep, resident []bool, 
 	}
 	if s.fits(need) {
 		s.load(need)
-		return routeDown(s.gateUp, s.down, xFlat, s.slotArray(ids, rows, k, keep), grouped)
+		return routeDownWithLoRA(s.gateUp, s.down, xFlat, s.slotArray(ids, rows, k, keep), grouped, s.activeLoRA)
 	}
 	// A dropped route joins a kept expert's segment with score 0.
 	routed := slices.Clone(ids)
@@ -311,13 +346,24 @@ func (s *expertSlots) slotArray(ids []int32, rows, k int, keep []bool) *mlx.Arra
 // not hold an expert of need.
 func (s *expertSlots) fits(need []int32) bool {
 	missing, free := 0, 0
+	var needBits [256]bool
+	useBits := s.cache.experts <= len(needBits)
 	for _, e := range need {
+		if useBits {
+			needBits[e] = true
+		}
 		if s.expertSlot[e] < 0 {
 			missing++
 		}
 	}
 	for _, e := range s.slotExpert {
-		if e < 0 || !slices.Contains(need, int32(e)) {
+		if e < 0 {
+			free++
+		} else if useBits {
+			if !needBits[e] {
+				free++
+			}
+		} else if !slices.Contains(need, int32(e)) {
 			free++
 		}
 	}
@@ -377,9 +423,8 @@ func (s *expertSlots) overlapped(xFlat *mlx.Array, ids []int32, keep, resident [
 	mlx.AsyncEval(outA)
 	s.loadWith(need, views, true)
 	outB, orderB := s.routeOutputs(xFlat, routed, second, false)
-	s.cache.statsMu.Lock()
-	s.cache.stats.OverlapVisits++
-	s.cache.statsMu.Unlock()
+	c := s.cache
+	c.fwdStats.OverlapVisits++
 	k := len(ids) / xFlat.Dim(0)
 	return assembleRoutes([]*mlx.Array{outA, outB}, [][]int32{orderA, orderB}, dropped, xFlat.Dim(0), k, xFlat.Dim(1))
 }
@@ -451,10 +496,8 @@ func (s *expertSlots) segmentedRoutes(xFlat *mlx.Array, ids []int32, keep []bool
 		segments = append(segments, order[:n])
 		order = order[n:]
 	}
-	s.cache.statsMu.Lock()
-	s.cache.stats.Segmented++
-	s.cache.stats.Segments += uint64(len(segments))
-	s.cache.statsMu.Unlock()
+	s.cache.fwdStats.Segmented++
+	s.cache.fwdStats.Segments += uint64(len(segments))
 
 	rows := xFlat.Dim(0)
 	var outputs []*mlx.Array
@@ -536,9 +579,9 @@ func (s *expertSlots) routeOutputs(xFlat *mlx.Array, ids, routes []int32, groupe
 	x := mlx.Take(xFlat, mlx.FromValues(tokenRows, b), 0)
 	var down *mlx.Array
 	if usePresorted {
-		down = routeDownPresorted(s.gateUp, s.down, x, mlx.FromValues(slotIDs, b, 1))
+		down = routeDownPresorted(s.gateUp, s.down, x, mlx.FromValues(slotIDs, b, 1), s.activeLoRA)
 	} else {
-		down = routeDown(s.gateUp, s.down, x, mlx.FromValues(slotIDs, b, 1), grouped).Reshape(b, xFlat.Dim(1))
+		down = routeDownWithLoRA(s.gateUp, s.down, x, mlx.FromValues(slotIDs, b, 1), grouped, s.activeLoRA).Reshape(b, xFlat.Dim(1))
 	}
 	if b > n {
 		down = down.Slice(mlx.Slice(0, n), mlx.Slice())
@@ -573,15 +616,38 @@ func (s *expertSlots) loadWith(need []int32, overlapViews [expertParts][]byte, o
 	}
 	loadStart := time.Now()
 	defer func() { c.loadSpent += time.Since(loadStart) }()
-	var victims []int
+	var needBits [256]bool
+	useBits := c.experts <= len(needBits)
+	if useBits {
+		for _, e := range need {
+			needBits[e] = true
+		}
+	}
+	victims := make([]int, 0, len(s.slotExpert))
 	for slot, e := range s.slotExpert {
-		if e < 0 || !slices.Contains(need, int32(e)) {
+		if e < 0 || (useBits && !needBits[e]) || (!useBits && !slices.Contains(need, int32(e))) {
 			victims = append(victims, slot)
 		}
 	}
-	slices.SortStableFunc(victims, s.victimOrder())
 	if len(victims) < len(missing) {
 		panic(fmt.Sprintf("Qwen expert cache layer %d: %d missing experts for %d free slots", s.layer, len(missing), len(victims)))
+	}
+	// Partial stable selection when only a few victims are needed (typical decode: 1-4 of ~50 slots).
+	less := s.victimOrder()
+	kNeed := len(missing)
+	if kNeed*4 < len(victims) {
+		for i := range kNeed {
+			best := i
+			for j := i + 1; j < len(victims); j++ {
+				if c := less(victims[j], victims[best]); c < 0 || (c == 0 && victims[j] < victims[best]) {
+					best = j
+				}
+			}
+			victims[i], victims[best] = victims[best], victims[i]
+		}
+		victims = victims[:kNeed]
+	} else {
+		slices.SortStableFunc(victims, less)
 	}
 	if overlap {
 		s.loadDirect(missing, victims, overlapViews, false)
@@ -614,10 +680,13 @@ func (s *expertSlots) loadWith(need []int32, overlapViews [expertParts][]byte, o
 // may go straight into them (OLLAMA_QWEN4_DIRECT_SLOTS, on by default):
 // every bank array row-contiguous with one stride per slot.
 func (s *expertSlots) slotViews() ([expertParts][]byte, bool) {
-	var views [expertParts][]byte
 	if !s.cache.cfg.DirectSlots {
-		return views, false
+		return [expertParts][]byte{}, false
 	}
+	if s.hasCachedViews {
+		return s.cachedViews, true
+	}
+	var views [expertParts][]byte
 	parts := s.cache.store.layers[s.layer].parts
 	for i, arr := range s.arrays() {
 		v := arr.HostView()
@@ -626,6 +695,8 @@ func (s *expertSlots) slotViews() ([expertParts][]byte, bool) {
 		}
 		views[i] = v
 	}
+	s.cachedViews = views
+	s.hasCachedViews = true
 	return views, true
 }
 
@@ -660,9 +731,7 @@ func (s *expertSlots) loadDirect(missing, victims []int, views [expertParts][]by
 	for i, e := range missing {
 		s.adopt(victims[i], e)
 	}
-	c.statsMu.Lock()
-	c.stats.DirectLoads += uint64(len(missing))
-	c.statsMu.Unlock()
+	c.fwdStats.DirectLoads += uint64(len(missing))
 	c.countLoads(s.layer, len(missing))
 }
 
@@ -697,4 +766,7 @@ func (s *expertSlots) adopt(slot, expert int) {
 	}
 	s.slotExpert[slot], s.expertSlot[expert] = expert, slot
 	s.resident++
+	if len(s.loraBanks) > 0 {
+		s.syncLoRASlots(slot, expert)
+	}
 }

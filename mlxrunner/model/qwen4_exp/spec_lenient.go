@@ -77,3 +77,61 @@ func parseQwen4SpecSlack(v string) (float64, error) {
 
 // SpecSlack reports Qwen 4's acceptance slack (0: standard acceptance).
 func (m *Model) SpecSlack() float64 { return qwen4SpecSlack }
+
+// OLLAMA_QWEN4_KL_MU=mu (> 0, off by default) enables exact KKT KL-optimal
+// speculative acceptance (r = argmax_r sum min(q, r) - mu * KL(p || r)) on
+// sparse top-k/top-p sampled verify rounds. Smaller mu buys more acceptance at
+// higher KLD; mu -> +inf recovers standard lossless acceptance.
+const envQwen4KLMu = "OLLAMA_QWEN4_KL_MU"
+
+var qwen4KLMu = func() float64 {
+	mu, err := parseQwen4KLMu(os.Getenv(envQwen4KLMu))
+	if err != nil {
+		slog.Warn("Qwen KKT KL mu: want off or a number > 0; off", "env", envQwen4KLMu, "value", strings.TrimSpace(os.Getenv(envQwen4KLMu)))
+	}
+	return mu
+}()
+
+func parseQwen4KLMu(v string) (float64, error) {
+	v = strings.TrimSpace(v)
+	if v == "" || strings.EqualFold(v, "off") || v == "0" {
+		return 0, nil
+	}
+	mu, err := strconv.ParseFloat(v, 64)
+	if err != nil || math.IsNaN(mu) || math.IsInf(mu, 0) || mu <= 0 {
+		return 0, fmt.Errorf("%s=%q: want off or a number > 0", envQwen4KLMu, v)
+	}
+	return mu, nil
+}
+
+// SpecKLMu reports Qwen 4's KKT KL-optimal acceptance penalty mu (0: off).
+func (m *Model) SpecKLMu() float64 { return qwen4KLMu }
+
+// OLLAMA_QWEN4_KL_TARGET=t (> 0, off by default) runs a closed-loop per-request
+// controller over KKT mu so live speculative KL(p || r) tracks target t nats
+// (preventing high-entropy tasks from exceeding the KLD budget while spending
+// unused KLD headroom on low-entropy code/math tasks).
+const envQwen4KLTarget = "OLLAMA_QWEN4_KL_TARGET"
+
+var qwen4KLTarget = func() float64 {
+	t, err := parseQwen4KLTarget(os.Getenv(envQwen4KLTarget))
+	if err != nil {
+		slog.Warn("Qwen KKT KL target: want off or a number > 0; off", "env", envQwen4KLTarget, "value", strings.TrimSpace(os.Getenv(envQwen4KLTarget)))
+	}
+	return t
+}()
+
+func parseQwen4KLTarget(v string) (float64, error) {
+	v = strings.TrimSpace(v)
+	if v == "" || strings.EqualFold(v, "off") || v == "0" {
+		return 0, nil
+	}
+	t, err := strconv.ParseFloat(v, 64)
+	if err != nil || math.IsNaN(t) || math.IsInf(t, 0) || t <= 0 {
+		return 0, fmt.Errorf("%s=%q: want off or a number > 0", envQwen4KLTarget, v)
+	}
+	return t, nil
+}
+
+// SpecKLTarget reports Qwen 4's closed-loop per-token KLD target (0: off).
+func (m *Model) SpecKLTarget() float64 { return qwen4KLTarget }

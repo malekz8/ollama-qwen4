@@ -51,20 +51,8 @@ func Classify(inv Inventory, requested string) (Classification, error) {
 	}
 
 	kind := detectKind(inv)
-	if inv.Config.Architecture() == inkling2Architecture {
-		kind, err = classifyInkling2Banks(inv, kind)
-		if err != nil {
-			return Classification{}, err
-		}
-		if kind == SourceFloat && requested != "" {
-			return Classification{}, fmt.Errorf("Inkling 2 requires importing the source weights without --quantize (requested %q)", requested)
-		}
-	}
 	switch kind {
 	case SourceFloat:
-		if requested != "" && inv.Config.Architecture() == "Inkling2ForConditionalGenerationMTP" {
-			return Classification{}, fmt.Errorf("Inkling 2 MTP requires importing the draft weights without --draft-quantize (requested %q)", requested)
-		}
 		return Classification{Kind: SourceFloat, Quantize: requested}, nil
 
 	case SourcePrequantized:
