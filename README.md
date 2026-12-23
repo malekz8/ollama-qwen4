@@ -21,7 +21,6 @@
 >   are in [REPORT.md](REPORT.md), [INKLING.md](INKLING.md) and [PREFETCH-DESIGN.md](PREFETCH-DESIGN.md).
 >
 > Not affiliated with Ollama, Qwen/Alibaba or Thinking Machines. Below is Ollama's upstream README.
-
 # Ollama
 
 Start building with open models. Access the latest releases locally or in the cloud with complete privacy.
