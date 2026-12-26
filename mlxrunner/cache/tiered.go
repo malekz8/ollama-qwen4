@@ -226,6 +226,12 @@ type TieredKVCache struct {
 	// hard, when set, tracks MTP-rejected generated tokens so hard blocks
 	// stay at >= 8-bit instead of demoting to 4-bit.
 	hard *HardBlocks
+
+	// cls, when set (opt-in via SetBudgetBytes / SetCLSController), enforces
+	// an O(1) memory budget with ambient noise gating, intrinsic salience
+	// protection, and a 128-byte BLAKE2b whole-symbol SPILL boundary.
+	// Nil by default: preserves exact existing TieredKVCache behavior.
+	cls *CLSBudgetController
 }
 
 // TierStats counts demotion work since the cache was created.
@@ -252,6 +258,44 @@ func (c *TieredKVCache) SetHardBlocks(h *HardBlocks) { c.hard = h }
 // HardBlocks returns the attached MTP-rejection tracker, nil if none.
 func (c *TieredKVCache) HardBlocks() *HardBlocks { return c.hard }
 
+// SetBudgetBytes enables (when > 0) or disables (when <= 0) O(1) CLS-v2
+// salience-bounded KV budget enforcement on this cache.
+func (c *TieredKVCache) SetBudgetBytes(budgetBytes int64) {
+	if budgetBytes <= 0 {
+		c.cls = nil
+		return
+	}
+	if c.cls == nil {
+		c.cls = NewCLSBudgetController(budgetBytes, c.cfg.Block)
+	} else {
+		c.cls.BudgetBytes = budgetBytes
+	}
+}
+
+// SetCLSController attaches a custom CLS-v2 controller (nil disables it).
+func (c *TieredKVCache) SetCLSController(ctrl *CLSBudgetController) { c.cls = ctrl }
+
+// CLSController returns the attached CLS-v2 controller, nil if disabled.
+func (c *TieredKVCache) CLSController() *CLSBudgetController { return c.cls }
+
+// TotalBytes returns the current stored byte footprint of quantized runs plus
+// the allocated bf16 tail buffer.
+func (c *TieredKVCache) TotalBytes() int64 {
+	var total int64
+	for _, r := range c.runs {
+		total += r.bytes()
+	}
+	if c.keys != nil {
+		total += int64(c.keys.NumBytes() + c.values.NumBytes())
+	}
+	return total
+}
+
+// CLSStats returns the current CLS-v2 spill/eviction/noise telemetry.
+func (c *TieredKVCache) CLSStats() CLSSpillSummary {
+	return c.cls.Summary(c.TotalBytes())
+}
+
 // Config returns the cache's tier settings.
 func (c *TieredKVCache) Config() TierConfig { return c.cfg }
 
@@ -274,6 +318,9 @@ func (c *TieredKVCache) Update(_ *batch.Batch, keys, values *mlx.Array) *nn.KVHi
 	c.demote()
 	start := c.offset
 	c.appendTail(keys, values)
+	if c.cls != nil && c.cls.BudgetBytes > 0 {
+		c.enforceBudget()
+	}
 	// The runs are final for this forward, so the state at a scheduled
 	// offset inside it is the runs plus the tail up to that offset.
 	for _, o := range c.snapshots.scheduledIn(start, c.offset) {
@@ -403,6 +450,28 @@ func (c *TieredKVCache) demote() {
 			}
 			end = he
 		}
+		if c.cls != nil {
+			// Preserve attention sinks [0, SinkTokens) at bf16.
+			if c.cls.SinkTokens > 0 && p < c.cls.SinkTokens {
+				return 16, min(end, c.cls.SinkTokens)
+			}
+			// Ambient noise blocks demote immediately to FloorBits (once out of the recent tail).
+			if bits < 16 {
+				isNoise, ne := c.cls.RunNoise(p, end)
+				if isNoise {
+					return c.cfg.FloorBits, ne
+				}
+				end = ne
+				// High-salience Hippocampus blocks stay at >= 8-bit.
+				if bits < 8 {
+					isHot, he := c.cls.RunHot(p, end)
+					if isHot {
+						return 8, he
+					}
+					end = he
+				}
+			}
+		}
 		return bits, end
 	}
 	// lowest is the smallest target in [lo, hi): scan runs because pinned
@@ -530,6 +599,155 @@ func (c *TieredKVCache) demote() {
 		}
 	}
 	c.runs = runs
+}
+
+// enforceBudget enforces an O(1) memory cap (c.cls.BudgetBytes) by first
+// demoting older tail blocks if needed, then demoting non-sink/non-pinned runs
+// to FloorBits, and finally evicting lowest-salience runs (ambient noise first)
+// while preserving attention sinks [0, SinkTokens), pinned runs, and the recent
+// bf16 tail. When c.cls == nil or BudgetBytes <= 0 this is never called.
+func (c *TieredKVCache) enforceBudget() {
+	if c.cls == nil || c.cls.BudgetBytes <= 0 || c.TotalBytes() <= c.cls.BudgetBytes {
+		return
+	}
+	// Step 1: if the bf16 tail holds older complete blocks beyond Recent, push
+	// them into quantized runs first (also flush any complete tail blocks when
+	// tail alone exceeds budget).
+	c.demote()
+	if c.TotalBytes() <= c.cls.BudgetBytes {
+		return
+	}
+	// If the bf16 tail still holds more than one Block of tokens and we are over
+	// budget, quantize the head of the tail down to keep at most cfg.Block recent
+	// tokens in bf16.
+	keepTail := max(c.cfg.Block, 1)
+	if c.keys != nil && c.offset-c.tailStart > keepTail {
+		cut := ((c.offset - keepTail) / c.cfg.Block) * c.cfg.Block
+		if cut > c.tailStart {
+			k := sliceTokens(c.keys, 0, cut-c.tailBase)
+			v := sliceTokens(c.values, 0, cut-c.tailBase)
+			r := newTieredRun(c.tailStart, cut, c.cfg.FloorBits)
+			r.k = c.quantize(k, c.cfg.FloorBits)
+			r.v = c.quantize(v, c.cfg.FloorBits)
+			r.scope.Attach(r.arrays()...)
+			c.runs = append(c.runs, r)
+			c.tailStart = cut
+			c.compactTail()
+		}
+	}
+	if c.TotalBytes() <= c.cls.BudgetBytes {
+		return
+	}
+	// Step 2: aggressively demote non-sink, non-pinned runs above FloorBits down
+	// to FloorBits (ambient-noise and lowest-salience first).
+	sinkEnd := c.cls.SinkTokens
+	for c.TotalBytes() > c.cls.BudgetBytes {
+		victim := -1
+		victimScore := 0.0
+		for i, r := range c.runs {
+			if r.bits <= c.cfg.FloorBits || r.end <= sinkEnd {
+				continue
+			}
+			if r.bits == 16 && c.pins != nil {
+				if pinned, _ := c.pins.Run(r.start, r.end); pinned {
+					continue
+				}
+			}
+			sc := c.cls.RangeSalience(r.start, r.end)
+			if victim < 0 || sc < victimScore {
+				victim, victimScore = i, sc
+			}
+		}
+		if victim < 0 {
+			break
+		}
+		r := c.runs[victim]
+		// Preserve any leading sink tokens inside r.
+		if r.start < sinkEnd && r.end > sinkEnd {
+			sk, sv := r.slice(r.start, sinkEnd)
+			sinkRun := newTieredRun(r.start, sinkEnd, r.bits)
+			for a := range 3 {
+				if sk[a] != nil {
+					sinkRun.k[a], sinkRun.v[a] = copyTokens(sk[a]), copyTokens(sv[a])
+				}
+			}
+			sinkRun.scope.Attach(sinkRun.arrays()...)
+
+			rk, rv := r.slice(sinkEnd, r.end)
+			dem := newTieredRun(sinkEnd, r.end, c.cfg.FloorBits)
+			dem.k = c.quantize(c.dequantize(rk, r.bits), c.cfg.FloorBits)
+			dem.v = c.quantize(c.dequantize(rv, r.bits), c.cfg.FloorBits)
+			dem.scope.Attach(dem.arrays()...)
+			c.stats.Requantized += r.end - sinkEnd
+			r.release()
+			c.runs = slices.Replace(c.runs, victim, victim+1, sinkRun, dem)
+		} else {
+			dem := newTieredRun(r.start, r.end, c.cfg.FloorBits)
+			dem.k = c.quantize(c.dequantize(r.k, r.bits), c.cfg.FloorBits)
+			dem.v = c.quantize(c.dequantize(r.v, r.bits), c.cfg.FloorBits)
+			dem.scope.Attach(dem.arrays()...)
+			c.stats.Requantized += r.end - r.start
+			r.release()
+			c.runs[victim] = dem
+		}
+	}
+	if c.TotalBytes() <= c.cls.BudgetBytes {
+		return
+	}
+	// Step 3: evict lowest-salience non-sink, non-pinned runs (splitting off
+	// sink tokens or a single block if needed) until within budget.
+	for c.TotalBytes() > c.cls.BudgetBytes {
+		victim := -1
+		victimScore := 0.0
+		for i, r := range c.runs {
+			if r.end <= sinkEnd {
+				continue
+			}
+			if r.bits == 16 && c.pins != nil {
+				if pinned, _ := c.pins.Run(r.start, r.end); pinned {
+					continue
+				}
+			}
+			sc := c.cls.RangeSalience(r.start, r.end)
+			if victim < 0 || sc < victimScore {
+				victim, victimScore = i, sc
+			}
+		}
+		if victim < 0 {
+			break
+		}
+		r := c.runs[victim]
+		evictStart := max(r.start, sinkEnd)
+		// Evict one block at a time from a large run so we don't drop more
+		// history than required to meet the O(1) budget.
+		evictEnd := min(r.end, evictStart+max(c.cfg.Block, 1))
+		var repl []*tieredRun
+		if evictStart > r.start {
+			k, v := r.slice(r.start, evictStart)
+			head := newTieredRun(r.start, evictStart, r.bits)
+			for a := range 3 {
+				if k[a] != nil {
+					head.k[a], head.v[a] = copyTokens(k[a]), copyTokens(v[a])
+				}
+			}
+			head.scope.Attach(head.arrays()...)
+			repl = append(repl, head)
+		}
+		if evictEnd < r.end {
+			k, v := r.slice(evictEnd, r.end)
+			tail := newTieredRun(evictEnd, r.end, r.bits)
+			for a := range 3 {
+				if k[a] != nil {
+					tail.k[a], tail.v[a] = copyTokens(k[a]), copyTokens(v[a])
+				}
+			}
+			tail.scope.Attach(tail.arrays()...)
+			repl = append(repl, tail)
+		}
+		c.cls.RecordEviction(evictStart, evictEnd)
+		r.release()
+		c.runs = slices.Replace(c.runs, victim, victim+1, repl...)
+	}
 }
 
 // copyTokens makes a run's own copy of a (possibly sliced) array, so a run
@@ -711,6 +929,11 @@ func (s *tieredSnapshot) pendingBytes() int {
 
 func (s *tieredSnapshot) SetMaterializeHook(fn func(delta int)) { s.onMaterialize = fn }
 
+// WholeState marks tieredSnapshot as a self-contained whole-state snapshot at
+// its offset (not edge-local), so attachCapturedSnapshots keeps it directly
+// without clipping [0, startOffset) via Split.
+func (s *tieredSnapshot) WholeState() bool { return true }
+
 func (s *tieredSnapshot) Close() {
 	releaseRuns(s.runs)
 	s.runs = nil
@@ -765,6 +988,9 @@ func (c *TieredKVCache) Restore(snapshot Snapshot, target int) bool {
 	}
 	if c.hard != nil {
 		c.hard.Truncate(target)
+	}
+	if c.cls != nil {
+		c.cls.Truncate(target)
 	}
 	if target >= c.tailStart {
 		c.offset = target
@@ -844,10 +1070,86 @@ func (c *TieredKVCache) Merge(parent, child Snapshot) Snapshot {
 	return child
 }
 
-// Split cannot recover the state at an earlier offset: the child keeps the
-// snapshot and the parent gets none.
-func (c *TieredKVCache) Split(snapshot Snapshot, _ int) (Snapshot, Snapshot) {
-	return nil, snapshot
+// Split divides a whole-state tiered snapshot at offset `at`, returning a
+// valid parent snapshot for [0, at) while keeping the child snapshot for
+// [0, s.offset). Runs are shared by reference where possible and at most one
+// straddling quantized run is sliced. Preserving the parent snapshot prevents
+// trie splits on multi-turn tool-call divergence from losing KV cache state.
+func (c *TieredKVCache) Split(snapshot Snapshot, at int) (Snapshot, Snapshot) {
+	if snapshot == nil {
+		return nil, nil
+	}
+	s, ok := snapshot.(*tieredSnapshot)
+	if !ok {
+		return nil, snapshot
+	}
+	if at <= 0 {
+		return nil, snapshot
+	}
+	if at >= s.offset {
+		return snapshot, nil
+	}
+	parent := &tieredSnapshot{
+		offset:  at,
+		scope:   mlx.NewScope(),
+		heads:   s.heads,
+		headDim: s.headDim,
+		dtype:   s.dtype,
+		pins:    s.pins.clip(at),
+		hard:    s.hard.clip(at),
+	}
+	if at >= s.tailStart {
+		parent.tailStart = s.tailStart
+		parent.runs = retainRuns(s.runs)
+		if at > s.tailStart {
+			if s.cache != nil {
+				parent.cache = s.cache
+				s.cache.lazySnaps = append(s.cache.lazySnaps, parent)
+			} else if s.tailK != nil {
+				n := at - s.tailStart
+				copies := mlx.ScopedAsyncEval(func() []*mlx.Array {
+					return []*mlx.Array{
+						copyTokens(sliceTokens(s.tailK, 0, n)),
+						copyTokens(sliceTokens(s.tailV, 0, n)),
+					}
+				})
+				parent.scope.Attach(copies...)
+				parent.tailK, parent.tailV = copies[0], copies[1]
+			}
+		}
+		return parent, snapshot
+	}
+	parent.tailStart = at
+	var runs []*tieredRun
+	for _, r := range s.runs {
+		switch {
+		case r.end <= at:
+			r.retain()
+			runs = append(runs, r)
+		case r.start >= at:
+		default:
+			cut := newTieredRun(r.start, at, r.bits)
+			var idxs []int
+			copies := mlx.ScopedAsyncEval(func() []*mlx.Array {
+				k, v := r.slice(r.start, at)
+				var out []*mlx.Array
+				for a := range 3 {
+					if k[a] != nil {
+						idxs = append(idxs, a)
+						out = append(out, copyTokens(k[a]), copyTokens(v[a]))
+					}
+				}
+				return out
+			})
+			for i, a := range idxs {
+				cut.k[a], cut.v[a] = copies[2*i], copies[2*i+1]
+			}
+			cut.scope.Attach(cut.arrays()...)
+			runs = append(runs, cut)
+		}
+	}
+	parent.runs = runs
+	return parent, snapshot
 }
 
 func (c *TieredKVCache) Free() {

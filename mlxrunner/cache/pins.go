@@ -225,6 +225,33 @@ func (ck *pinCheckpoint) release() {
 	}
 }
 
+// clip returns an independent checkpoint truncated to offset o (used when
+// splitting a whole-state tiered snapshot at an earlier trie boundary).
+func (ck *pinCheckpoint) clip(o int) *pinCheckpoint {
+	if ck == nil {
+		return nil
+	}
+	o = min(max(o, 0), ck.end)
+	n := min(len(ck.states), o)
+	spans, _ := clipSpans(ck.spans, n)
+	out := &pinCheckpoint{
+		end:    o,
+		states: ck.states[:n:n],
+		spans:  spans,
+		scope:  mlx.NewScope(),
+		refs:   1,
+	}
+	for _, e := range ck.pending {
+		if e.start >= o {
+			break
+		}
+		ids := e.ids.Clone()
+		out.scope.Attach(ids)
+		out.pending = append(out.pending, pendingIDs{start: e.start, n: min(e.n, o-e.start), ids: ids})
+	}
+	return out
+}
+
 // restore replaces the state with ck's (another sequence's checkpoint
 // included).
 func (p *Pins) restore(ck *pinCheckpoint) {

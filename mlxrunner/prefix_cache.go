@@ -60,11 +60,12 @@ type prefixCache struct {
 	// resume: an agent re-sends the prompt with the reply re-rendered (its
 	// thinking dropped), so the next prompt diverges right after this one,
 	// and with aligned prefill it can only restore at a full-batch boundary.
-	// Cold-history eviction (compression feedback, headroom trimming) keeps
-	// this one checkpoint of the active path; evicting it re-prefilled every
-	// agent turn from token 0 on a 16 GB Mac (Inkling: ~170 MB of sliding
-	// window state). The frontier and idle slots yield as before.
-	resumeOffset int
+	// resumeFallbackOffset protects an additional pre-turn-header checkpoint
+	// (e.g. 16 tokens before prompt end) for multi-token assistant/think/tool
+	// templates. Cold-history eviction keeps these active-path checkpoints;
+	// evicting them re-prefilled every agent turn from token 0 on a 16 GB Mac.
+	resumeOffset         int
+	resumeFallbackOffset int
 }
 
 // pendingSnapshot is a snapshot scheduled to be taken during prefill.
@@ -576,6 +577,10 @@ func (s *cacheSession) attachCapturedSnapshots(node *trieNode, snaps []cache.Sna
 			snaps[i].Close()
 			continue
 		}
+		if _, whole := snaps[i].(interface{ WholeState() bool }); whole {
+			next[i] = snaps[i]
+			continue
+		}
 		head, tail := kv.Split(snaps[i], node.startOffset())
 		if head != nil {
 			head.Close()
@@ -868,10 +873,14 @@ func oldestColdHistory(caches, idle []*prefixCache, preferred map[*trieNode]int)
 	return owner, oldest, idleSelected
 }
 
-// isResumeCheckpoint reports whether n is the checkpoint the active
+// isResumeCheckpoint reports whether n is a checkpoint the active
 // conversation's next turn resumes from (see prefixCache.resumeOffset).
 func (c *prefixCache) isResumeCheckpoint(n *trieNode) bool {
-	return c.resumeOffset > 0 && n.endOffset == c.resumeOffset && slices.Contains(c.activePath, n)
+	if !slices.Contains(c.activePath, n) {
+		return false
+	}
+	return (c.resumeOffset > 0 && n.endOffset == c.resumeOffset) ||
+		(c.resumeFallbackOffset > 0 && n.endOffset == c.resumeFallbackOffset)
 }
 
 func evictColdHistory(caches, idle []*prefixCache, preferred map[*trieNode]int) bool {
@@ -918,7 +927,7 @@ func (c *prefixCache) enforceEvictionPolicy() {
 		frontier := c.activePath[len(c.activePath)-1]
 		var best *trieNode
 		walkNodes(c.root, func(n *trieNode) bool {
-			if n == c.root || n == frontier || len(n.children) > 1 {
+			if n == c.root || n == frontier || len(n.children) > 1 || c.isResumeCheckpoint(n) {
 				return true
 			}
 			// Evict: oldest, then deepest, then largest.

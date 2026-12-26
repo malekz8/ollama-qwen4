@@ -1,9 +1,11 @@
 package qwen4_exp
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"math"
+	"sync"
 
 	"github.com/ollama/ollama/mlx"
 	"github.com/ollama/ollama/mlxrunner/batch"
@@ -99,6 +101,73 @@ type VisionAdapter struct {
 	MM              multimodalConfig
 	HiddenSize      int32
 	VisionMaxPixels int32
+
+	cacheMu    sync.Mutex
+	cacheOrder []string
+	cache      map[string]*mlx.Array
+}
+
+const visionCacheMax = 4
+
+func visionItemHash(item *model.PreparedItem) string {
+	if item == nil || len(item.MediaData) == 0 {
+		return ""
+	}
+	h := sha256.New()
+	for _, d := range item.Dims {
+		fmt.Fprintf(h, "%d,", d)
+	}
+	h.Write([]byte{0})
+	// Hash float32 patch payload directly via raw byte view (safe, fast, exact).
+	var buf [4]byte
+	for _, v := range item.MediaData {
+		bits := math.Float32bits(v)
+		buf[0], buf[1], buf[2], buf[3] = byte(bits), byte(bits>>8), byte(bits>>16), byte(bits>>24)
+		h.Write(buf[:])
+	}
+	return fmt.Sprintf("%x", h.Sum(nil))
+}
+
+func (a *VisionAdapter) cacheGet(key string) *mlx.Array {
+	if key == "" {
+		return nil
+	}
+	a.cacheMu.Lock()
+	defer a.cacheMu.Unlock()
+	feat := a.cache[key]
+	if feat == nil {
+		return nil
+	}
+	for i, k := range a.cacheOrder {
+		if k == key {
+			a.cacheOrder = append(a.cacheOrder[:i], a.cacheOrder[i+1:]...)
+			a.cacheOrder = append(a.cacheOrder, key)
+			break
+		}
+	}
+	return feat
+}
+
+func (a *VisionAdapter) cachePut(key string, feat *mlx.Array) {
+	if key == "" || feat == nil {
+		return
+	}
+	a.cacheMu.Lock()
+	defer a.cacheMu.Unlock()
+	if a.cache == nil {
+		a.cache = make(map[string]*mlx.Array, visionCacheMax)
+	}
+	if _, exists := a.cache[key]; exists {
+		a.cache[key] = feat
+		return
+	}
+	for len(a.cacheOrder) >= visionCacheMax {
+		evict := a.cacheOrder[0]
+		a.cacheOrder = a.cacheOrder[1:]
+		delete(a.cache, evict)
+	}
+	a.cache[key] = feat
+	a.cacheOrder = append(a.cacheOrder, key)
 }
 
 type visionAdapterConfig struct {
@@ -320,8 +389,13 @@ func (a *VisionAdapter) PrepareMedia(segments []model.Segment) (*model.PreparedR
 }
 
 // EncodeMedia runs the vision tower over one image, returning the lazy
-// [numTokens, hidden] features.
+// [numTokens, hidden] features (backed by a 4-entry SHA-256 LRU cache so
+// repeated turns, warm-ups, or retries skip the bf16 vision tower forward).
 func (a *VisionAdapter) EncodeMedia(item *model.PreparedItem, data *mlx.Array) *mlx.Array {
+	cacheKey := visionItemHash(item)
+	if cached := a.cacheGet(cacheKey); cached != nil {
+		return cached
+	}
 	prep := item.Opaque.(preparedImage)
 	v := a.Vision
 	t := a.Tower
@@ -378,7 +452,12 @@ func (a *VisionAdapter) EncodeMedia(item *model.PreparedItem, data *mlx.Array) *
 	f := t.MergerFC1.Forward(merged).AsType(mlx.DTypeFloat32)
 	f = mlx.Mul(mlx.MulScalar(f, 0.5),
 		mlx.AddScalar(mlx.Erf(mlx.MulScalar(f, float32(1/math.Sqrt2))), 1))
-	return t.MergerFC2.Forward(f.AsType(merged.DType()))
+	out := t.MergerFC2.Forward(f.AsType(merged.DType()))
+	if cacheKey != "" {
+		mlx.Eval(out)
+		a.cachePut(cacheKey, out)
+	}
+	return out
 }
 
 // ScatterMedia overwrites the image-token rows this chunk covers with the

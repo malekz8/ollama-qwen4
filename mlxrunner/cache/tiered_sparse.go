@@ -24,6 +24,9 @@ func (c *TieredKVCache) UpdateNoHistory(_ *batch.Batch, keys, values *mlx.Array)
 	c.demote()
 	start := c.offset
 	c.appendTail(keys, values)
+	if c.cls != nil && c.cls.BudgetBytes > 0 {
+		c.enforceBudget()
+	}
 	for _, o := range c.snapshots.scheduledIn(start, c.offset) {
 		c.snapshots.captureReached(o, func(o int) Snapshot { return c.lazySnapshot(o) })
 	}
@@ -43,7 +46,7 @@ func (c *TieredKVCache) SparseAttendBlocks(
 	scale float32,
 	force bool,
 ) (*mlx.Array, bool) {
-	if len(c.runs) == 0 || c.keys == nil || blockSize <= 0 {
+	if len(c.runs) == 0 || c.keys == nil || blockSize <= 0 || (c.cls != nil && c.cls.evictedTokens > 0) {
 		return nil, false
 	}
 	if q.Dim(0) != 1 || blocks.Dim(0) != 1 || len(seqOffsets) != 1 {

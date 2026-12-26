@@ -127,10 +127,21 @@ func draftRowPolicyFrom(getenv func(string) string) (draftRowPolicy, error) {
 
 // verifyState is one verify forward's per-row bookkeeping.
 type verifyState struct {
-	pending bool      // BeginVerify was called: the next forward is a verify forward
-	on      bool      // the running forward is a verify forward with the policy on
-	extra   []float64 // per row: extra dropped mass, summed over visits
-	visits  int       // visits of the running forward that applied the policy
+	pending   bool      // BeginVerify was called: the next forward is a verify forward
+	on        bool      // the running forward is a verify forward with the policy on
+	extra     []float64 // per row: extra dropped mass, summed over visits
+	visits    int       // visits of the running forward that applied the policy
+	secondary []bool    // optional: secondary tree branch rows (Tau forced to 1.0 -> 0 extra SSD reads)
+}
+
+// SetSecondaryTreeRows marks which rows of the next verify forward are secondary
+// tree branches: they may only reuse experts that are already resident or already
+// queued by the primary spine (0 extra SSD reads), while still reporting their
+// extra dropped mass through RoughRows().
+func (m *Model) SetSecondaryTreeRows(secondary []bool) {
+	if m.experts != nil {
+		m.experts.verify.secondary = append([]bool(nil), secondary...)
+	}
 }
 
 // beginForward starts a forward of rows token rows per sequence.
@@ -187,10 +198,14 @@ func draftKeep(p draftRowPolicy, ids []int32, norm []float64, resident, base []b
 
 // fetchTau is the weight a missing expert of a visit's row must reach to
 // be read (0: every one): the threshold tau, raised to the draft-row tau on
-// a verify forward's draft rows.
+// a verify forward's draft rows, and 1.0 (resident/already-queued only, zero
+// extra SSD reads) on secondary tree branch rows.
 func (c *expertCache) fetchTau(row int) float64 {
 	if c.cfg.Mode != expertModeThreshold {
 		return 0
+	}
+	if row > 0 && row < len(c.verify.secondary) && c.verify.secondary[row] {
+		return 1.0
 	}
 	tau := c.cfg.Tau
 	if row > 0 && c.verify.on {

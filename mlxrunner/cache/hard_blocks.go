@@ -186,6 +186,14 @@ func (h *HardBlocks) restore(cp *hardCheckpoint) {
 	h.tokens = cpTokens
 }
 
+func (cp *hardCheckpoint) clip(offset int) *hardCheckpoint {
+	if cp == nil {
+		return nil
+	}
+	n := min(len(cp.tokens), max(offset, 0))
+	return &hardCheckpoint{tokens: cp.tokens[:n:n]}
+}
+
 // RecordSpeculation updates the shared HardBlocks tracker on a sequence's
 // caches (if any layer is a TieredKVCache with HardBlocks attached).
 func RecordSpeculation(caches []Cache, start, accepted int, hasNext, rejectedNext bool) {

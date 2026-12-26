@@ -69,11 +69,12 @@ type Model struct {
 
 	// kvTiers enables age-tiered quantized KV on the 10 full-attention layers
 	// (and the MTP draft layer) when OLLAMA_QWEN4_KV=tiered.
-	kvTiers      *cache.TierConfig
-	kvHardReject float64
-	kvPin        KVPin
-	markers      chatMarkers
-	pinWarned    bool
+	kvTiers       *cache.TierConfig
+	kvHardReject  float64
+	kvBudgetBytes int64
+	kvPin         KVPin
+	markers       chatMarkers
+	pinWarned     bool
 
 	// auxHiddenLayers taps layer outputs for an external DFlash/DFlash2 drafter.
 	auxHiddenLayers []int
@@ -126,6 +127,10 @@ func NewModel(root *model.Root) (model.Model, error) {
 	if err != nil {
 		return nil, err
 	}
+	kvBudgetBytes, err := kvBudgetBytesFromEnv()
+	if err != nil {
+		return nil, err
+	}
 	kvPin, err := KVPinFromEnv()
 	if err != nil {
 		return nil, err
@@ -134,22 +139,23 @@ func NewModel(root *model.Root) (model.Model, error) {
 	if kvTiers != nil {
 		slog.Info("qwen4 tiered KV", "recent", kvTiers.Recent, "q8", kvTiers.Q8, "q4", kvTiers.Q4,
 			"floor", kvTiers.FloorBits, "block", kvTiers.Block, "group", kvTiers.GroupSize,
-			"hard_reject", kvHardReject, "pin", kvPin.String())
+			"hard_reject", kvHardReject, "budget_mb", kvBudgetBytes>>20, "pin", kvPin.String())
 	}
 	m := &Model{
-		Config:       &cfg,
-		Layers:       make([]*Layer, cfg.NumHiddenLayers),
-		tok:          tok,
-		quantBits:    bits,
-		quantGroup:   group,
-		quantMode:    mode,
-		tensorQuant:  normalizeMLXTensorQuant(root.AllTensorQuant()),
-		configData:   configData,
-		hostPLE:      hostPLE,
-		kvTiers:      kvTiers,
-		kvHardReject: kvHardReject,
-		kvPin:        kvPin,
-		markers:      markers,
+		Config:        &cfg,
+		Layers:        make([]*Layer, cfg.NumHiddenLayers),
+		tok:           tok,
+		quantBits:     bits,
+		quantGroup:    group,
+		quantMode:     mode,
+		tensorQuant:   normalizeMLXTensorQuant(root.AllTensorQuant()),
+		configData:    configData,
+		hostPLE:       hostPLE,
+		kvTiers:       kvTiers,
+		kvHardReject:  kvHardReject,
+		kvBudgetBytes: kvBudgetBytes,
+		kvPin:         kvPin,
+		markers:       markers,
 	}
 	if mtpFilePathFromEnv() != "" || dflashDirFromEnv() != "" {
 		for _, layer := range root.Manifest.TensorLayers() {
@@ -242,6 +248,18 @@ func (m *Model) NewCaches() []cache.Cache {
 	}
 	convTail := m.LinearConvKernelDim - 1
 	convDim := 2*m.LinearNumKeyHeads*m.LinearKeyHeadDim + m.LinearNumValueHeads*m.LinearValueHeadDim
+	var fullAttnCount int64
+	if m.kvBudgetBytes > 0 {
+		for _, layer := range m.Layers {
+			if layer.Linear == nil {
+				fullAttnCount++
+			}
+		}
+	}
+	var perLayerBudget int64
+	if m.kvBudgetBytes > 0 && fullAttnCount > 0 {
+		perLayerBudget = max(1, m.kvBudgetBytes/fullAttnCount)
+	}
 	for i, layer := range m.Layers {
 		if layer.Linear != nil {
 			caches[i] = cache.NewRecurrentCache(convTail, convDim, m.LinearNumValueHeads, m.LinearValueHeadDim, m.LinearKeyHeadDim)
@@ -250,6 +268,9 @@ func (m *Model) NewCaches() []cache.Cache {
 				t := cache.NewTieredKVCache(*m.kvTiers)
 				t.SetPins(pins)
 				t.SetHardBlocks(hard)
+				if perLayerBudget > 0 {
+					t.SetBudgetBytes(perLayerBudget)
+				}
 				caches[i] = t
 			} else {
 				caches[i] = cache.NewKVCache()

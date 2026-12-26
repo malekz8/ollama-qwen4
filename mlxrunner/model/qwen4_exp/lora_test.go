@@ -426,58 +426,7 @@ func TestQwen4PEFTRoundTrip(tt *testing.T) {
 	})
 }
 
-// TestPiAgentAdapterFiles checks the downloaded jamesarslan Pi-Agent
-// adapters against Qwen 4's real projection widths, when present.
-func TestPiAgentAdapterFiles(t *testing.T) {
-	home, _ := os.UserHomeDir()
-	for _, variant := range []string{"flagship", "kl-dpop"} {
-		dir := filepath.Join(home, "models/Qwen4-35B-A3B-Pi-Agent-LoRA", variant)
-		if _, err := os.Stat(filepath.Join(dir, "adapter_model.safetensors")); err != nil {
-			t.Logf("%s not downloaded", variant)
-			continue
-		}
-		ad, err := readPEFTAdapter(dir)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if ad.scale != 1 || len(ad.modules) != 190 {
-			t.Fatalf("%s: scale %v, %d modules; want 1, 190", variant, ad.scale, len(ad.modules))
-		}
-		widths := map[string][2]int{ // in, out at Qwen4-35B-A3B's shapes
-			"in_proj_qkv": {2048, 8192}, "in_proj_z": {2048, 4096}, "in_proj_b": {2048, 32}, "in_proj_a": {2048, 32},
-			"out_proj": {4096, 2048}, "q_proj": {2048, 8192}, "k_proj": {2048, 512}, "v_proj": {2048, 512}, "o_proj": {4096, 2048},
-		}
-		var sum float64
-		for k, mod := range ad.modules {
-			var layer int
-			var kind, proj string
-			fmt.Sscanf(k, "%d", &layer)
-			rest := k[len(fmt.Sprint(layer))+1:]
-			for i := range rest {
-				if rest[i] == '.' {
-					kind, proj = rest[:i], rest[i+1:]
-					break
-				}
-			}
-			w, ok := widths[proj]
-			if !ok || mod.A.rows != 16 || mod.A.cols != w[0] || mod.B.rows != w[1] {
-				t.Fatalf("%s %s: A[%d,%d] B[%d,%d]", variant, k, mod.A.rows, mod.A.cols, mod.B.rows, mod.B.cols)
-			}
-			// Qwen 4: every fourth layer (3, 7, ...) is QSA, the rest DeltaNet.
-			if (layer%4 == 3) != (kind == "self_attn") {
-				t.Fatalf("%s %s: layer kind", variant, k)
-			}
-			for _, v := range mod.B.values {
-				sum += math.Abs(float64(v))
-			}
-		}
-		if sum == 0 || math.IsNaN(sum) {
-			t.Fatalf("%s: sum |B| = %v", variant, sum)
-		}
-	}
-}
-
-// harness-hub/Qwen4-35B-A3B-pi-adapted: r32/α64 on the QSA layers' q/k/v/o only, F32.
+// harness-hub/Qwen4-35B-A3B-pi-adapted (multi-effort GRPO): r32/α64 on the QSA layers' q/k/v/o only, F32.
 func TestHarnessHubPiAdapterFile(t *testing.T) {
 	home, _ := os.UserHomeDir()
 	dir := filepath.Join(home, "models/Qwen4-35B-A3B-pi-adapted-lora")

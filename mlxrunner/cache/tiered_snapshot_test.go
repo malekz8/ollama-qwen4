@@ -343,9 +343,21 @@ func TestTieredSnapshotMergeSplit(t *testing.T) {
 			if m := c.Merge(p, ch); m != ch || p.(*tieredSnapshot).runs != nil {
 				t.Fatal("merge should keep the child and close the parent")
 			}
-			if head, tail := c.Split(ch, 120); head != nil || tail != ch {
-				t.Fatal("split should leave the parent without a snapshot")
+			head, tail := c.Split(ch, 120)
+			if head == nil || tail != ch {
+				t.Fatal("split should preserve a valid parent snapshot and keep the child snapshot")
 			}
+			// Restoring the split parent snapshot at 120 must match rewinding ch to 120.
+			a, b := NewTieredKVCache(smallTiers()), NewTieredKVCache(smallTiers())
+			if !a.Restore(head, 120) || !b.Restore(ch, 120) {
+				t.Fatal("restore of split parent snapshot failed")
+			}
+			ak, av := feed(a, tok, 120, 160, 4, 1)
+			bk, bv := feed(b, tok, 120, 160, 4, 1)
+			sameHistory(t, "split parent restore", ak, av, bk, bv)
+			a.Free()
+			b.Free()
+			head.Close()
 			if c.Snapshot(150) != nil {
 				t.Fatal("snapshot of an empty edge")
 			}

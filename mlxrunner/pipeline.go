@@ -103,6 +103,19 @@ func (s *cacheSession) scheduleGenerationSnapshots() {
 	if len(offsets) > 0 {
 		resume = offsets[len(offsets)-1] // the pre-thinking capture
 	}
+	var fallback int
+	if len(s.prefill) == 0 {
+		// Multi-turn agent / tool-call prompts often differ across the last
+		// 5-16 tokens of the previous prompt (e.g. assistant turn header +
+		// <think>\n</think>\n\n). Capture an extra pre-turn-header checkpoint
+		// so whole-state caches (DeltaNet/Recurrent, Engram, TieredKV) resume
+		// instead of falling back to offset 0.
+		const preTurnHeader = 16
+		if pt := len(s.inputs) - preTurnHeader; pt > 0 {
+			offsets = append(offsets, pt)
+			fallback = prefillSnapshotOffset(s.items, pt, s.cache.draftLookahead)
+		}
+	}
 	for i := len(s.prefill) - 1; i >= 0; i-- {
 		start := 0
 		if i > 0 {
@@ -114,7 +127,11 @@ func (s *cacheSession) scheduleGenerationSnapshots() {
 			break
 		}
 	}
+	if resume > 0 {
+		resume = prefillSnapshotOffset(s.items, resume, s.cache.draftLookahead)
+	}
 	s.cache.resumeOffset = resume
+	s.cache.resumeFallbackOffset = fallback
 	s.schedulePrefillSnapshots(offsets)
 }
 

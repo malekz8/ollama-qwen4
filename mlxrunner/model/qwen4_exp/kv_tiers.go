@@ -23,7 +23,22 @@ const (
 	envKVBlock      = "OLLAMA_QWEN4_KV_BLOCK"       // demotion block in tokens (64)
 	envKVGroup      = "OLLAMA_QWEN4_KV_GROUP"       // quantization group along head_dim (64)
 	envKVHardReject = "OLLAMA_QWEN4_KV_HARD_REJECT" // MTP rejection rate >= this keeps a block at q8 (0.25; off disables)
+	envKVBudgetMB   = "OLLAMA_QWEN4_KV_BUDGET_MB"   // optional O(1) CLS-v2 total tiered KV budget in MiB (0/off disables)
 )
+
+// kvBudgetBytesFromEnv reads OLLAMA_QWEN4_KV_BUDGET_MB (MiB). 0 or off disables
+// CLS-v2 O(1) KV budget enforcement (preserving exact default behavior).
+func kvBudgetBytesFromEnv() (int64, error) {
+	s := strings.TrimSpace(os.Getenv(envKVBudgetMB))
+	if s == "" || strings.EqualFold(s, "off") || strings.EqualFold(s, "none") || s == "0" {
+		return 0, nil
+	}
+	mb, err := strconv.ParseInt(s, 10, 64)
+	if err != nil || mb < 0 {
+		return 0, fmt.Errorf("%s=%q: want a non-negative integer MiB or off", envKVBudgetMB, s)
+	}
+	return mb << 20, nil
+}
 
 const defaultKVHardReject = 0.25
 
@@ -168,19 +183,32 @@ func (m *Model) logKVTiers(caches []cache.Layer, before int) {
 	}
 	var owned []cache.Cache
 	var hard *cache.HardBlocks
+	var clsEvictedBlocks int
+	var clsSpill bool
+	var clsNoiseRatio float64
 	for _, l := range caches {
 		if c, ok := l.(*cache.TieredKVCache); ok {
 			owned = append(owned, c)
 			if hard == nil && c.HardBlocks() != nil {
 				hard = c.HardBlocks()
 			}
+			if c.CLSController() != nil {
+				st := c.CLSStats()
+				clsEvictedBlocks += st.EvictedBlocks
+				clsSpill = clsSpill || st.Spill
+				if st.NoiseShedRatio > clsNoiseRatio {
+					clsNoiseRatio = st.NoiseShedRatio
+				}
+			}
 		}
 	}
 	if hard != nil {
 		scored, rejected, hardBlocks := hard.Stats()
 		slog.Info("qwen4 tiered KV", "tokens", now, "full_attn_caches", len(owned), "tiers", FormatKVTierUsage(KVTierUsage(owned)),
-			"mtp_scored", scored, "mtp_rejected", rejected, "hard_q8_blocks", hardBlocks)
+			"mtp_scored", scored, "mtp_rejected", rejected, "hard_q8_blocks", hardBlocks,
+			"cls_spill", clsSpill, "cls_evicted_blocks", clsEvictedBlocks, "cls_noise_shed_ratio", clsNoiseRatio)
 		return
 	}
-	slog.Info("qwen4 tiered KV", "tokens", now, "full_attn_caches", len(owned), "tiers", FormatKVTierUsage(KVTierUsage(owned)))
+	slog.Info("qwen4 tiered KV", "tokens", now, "full_attn_caches", len(owned), "tiers", FormatKVTierUsage(KVTierUsage(owned)),
+		"cls_spill", clsSpill, "cls_evicted_blocks", clsEvictedBlocks, "cls_noise_shed_ratio", clsNoiseRatio)
 }

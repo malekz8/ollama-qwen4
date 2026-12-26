@@ -143,6 +143,15 @@ func Settings() []api.InklingSetting {
 		}
 	}
 	add(spec, envMaxDraft, maxDraftVal, "off", "optional cap on MTP speculative draft depth (off: adaptive unbounded)")
+	treeSpecVal := "off"
+	if v := raw("OLLAMA_QWEN4_TREE_SPEC"); v != "" && !strings.EqualFold(v, "off") && v != "0" {
+		if strings.EqualFold(v, "on") {
+			treeSpecVal = "8"
+		} else if n, err := strconv.Atoi(v); err == nil && n >= 2 {
+			treeSpecVal = strconv.Itoa(min(n, 12))
+		}
+	}
+	add(spec, "OLLAMA_QWEN4_TREE_SPEC", treeSpecVal, "off", "optional compact tree speculative decoding node count (off/0, on=8, or 2..12)")
 
 	lenient, lenientSet, lenientErr := parseQwen4SpecLenient(os.Getenv(envQwen4SpecLenient))
 	runnerWide := "runner-wide"
@@ -249,6 +258,14 @@ func Settings() []api.InklingSetting {
 		kvMode.Value, kvMode.Error = os.Getenv(envKV), tsErr.Error()
 	}
 	hr, hrErr := kvHardRejectFromEnv()
+	kvBudget, kvBudgetErr := kvBudgetBytesFromEnv()
+	kvBudgetVal := "off"
+	if kvBudget > 0 {
+		kvBudgetVal = fmt.Sprintf("%d", kvBudget>>20)
+	}
+	kb := add(kv, envKVBudgetMB, kvBudgetVal, "off", "optional CLS-v2 O(1) total tiered KV budget in MiB (off/0 disables)")
+	kb.Unused = notTiered
+	fail(kb, kvBudgetErr)
 	hrVal := "off"
 	if hr > 0 {
 		hrVal = fmtFloat(hr)
