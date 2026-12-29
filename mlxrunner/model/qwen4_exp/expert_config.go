@@ -81,10 +81,12 @@ type expertCacheConfig struct {
 	// its renormalized top-k weight is >= Tau (Tau 0 reads every one, the
 	// exact routing; Tau >= 1 reads none).
 	Tau float64
-	// ExactBoundaryLayers protects the first N and last N layers (e.g. N=2 ->
-	// L0, L1, L38, L39) from threshold expert dropping so boundary layers run
-	// exact top-k routing with zero extra RAM cost.
+	// ExactBoundaryLayers / ExactBoundaryTail protect the first N and last M
+	// layers (e.g. "2" -> L0, L1, L38, L39; "1:0" -> L0 only; "2:1" -> L0, L1,
+	// L39) from threshold expert dropping so boundary layers run exact top-k
+	// routing with zero extra RAM cost.
 	ExactBoundaryLayers int
+	ExactBoundaryTail   int
 	// Renorm scales a token's kept weights back to its full routing mass
 	// when routes were dropped (inkling2's THRESHOLD_RENORM; off by default).
 	Renorm bool
@@ -128,10 +130,40 @@ type expertCacheConfig struct {
 
 func defaultExpertCacheConfig() expertCacheConfig {
 	return expertCacheConfig{
-		Tau: defaultExpertTau, ExactBoundaryLayers: defaultExactBoundaryLayers, Readers: 16, ReadChunkKB: 256, MLXCacheMB: defaultMLXCacheMB,
+		Tau: defaultExpertTau, ExactBoundaryLayers: defaultExactBoundaryLayers, ExactBoundaryTail: defaultExactBoundaryLayers, Readers: 16, ReadChunkKB: 256, MLXCacheMB: defaultMLXCacheMB,
 		DirectSlots: true, Overlap: true, SkipDropped: true,
 		Prefetch: defaultPrefetchConfig(), DraftRows: defaultDraftRowPolicy,
 	}
+}
+
+// parseExactBoundaryLayers parses OLLAMA_QWEN4_EXACT_BOUNDARY_LAYERS: either
+// a single non-negative integer N (symmetric: first N and last N layers) or
+// an asymmetric pair "first:last" (e.g. "1:0", "2:1", "0:1").
+func parseExactBoundaryLayers(s string) (first, last int, err error) {
+	s = strings.TrimSpace(s)
+	if strings.EqualFold(s, "off") {
+		return 0, 0, nil
+	}
+	if a, b, ok := strings.Cut(s, ":"); ok {
+		first, err1 := strconv.Atoi(strings.TrimSpace(a))
+		last, err2 := strconv.Atoi(strings.TrimSpace(b))
+		if err1 != nil || err2 != nil || first < 0 || last < 0 {
+			return 0, 0, fmt.Errorf("%s=%q: want N or first:last with integers >= 0", envExactBoundaryLayers, s)
+		}
+		return first, last, nil
+	}
+	n, err := strconv.Atoi(s)
+	if err != nil || n < 0 {
+		return 0, 0, fmt.Errorf("%s=%q: want N or first:last with integers >= 0", envExactBoundaryLayers, s)
+	}
+	return n, n, nil
+}
+
+func formatExactBoundaryLayers(first, last int) string {
+	if first == last {
+		return strconv.Itoa(first)
+	}
+	return fmt.Sprintf("%d:%d", first, last)
 }
 
 // loadResidentCacheSizing parses only the expert cache settings needed for
@@ -236,7 +268,6 @@ func loadExpertCacheConfigWithOptions(getenv func(string) string, fallbackSlotPl
 	}{
 		{envExpertReaders, &cfg.Readers, 1},
 		{envReadChunkKB, &cfg.ReadChunkKB, 0},
-		{envExactBoundaryLayers, &cfg.ExactBoundaryLayers, 0},
 	} {
 		if v := getenv(setting.name); v != "" {
 			n, err := strconv.Atoi(v)
@@ -245,6 +276,13 @@ func loadExpertCacheConfigWithOptions(getenv func(string) string, fallbackSlotPl
 			}
 			*setting.dst = n
 		}
+	}
+	if v := getenv(envExactBoundaryLayers); v != "" {
+		first, last, err := parseExactBoundaryLayers(v)
+		if err != nil {
+			return cfg, false, err
+		}
+		cfg.ExactBoundaryLayers, cfg.ExactBoundaryTail = first, last
 	}
 	if cfg.Prefetch, err = prefetchConfigFrom(getenv); err != nil {
 		return cfg, false, err

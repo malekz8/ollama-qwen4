@@ -12,9 +12,8 @@ import (
 // notices a deeper draft becoming worthwhile.
 const depthProbeInterval = 4
 
-// depthProbeIntervalMax caps the probe backoff. Probes that keep changing nothing
-// double the interval up to this cap, trading slower re-engagement — worst case
-// plain decode speed, never below — for fewer probes.
+// depthProbeIntervalMax caps the probe backoff so a long parked stretch stays
+// nearly free.
 const depthProbeIntervalMax = 512
 
 // depthController drafts argmax_N EV(N) where EV(N) = committed(N) / cost(N), over
@@ -102,6 +101,10 @@ func (c *depthController) nextFor(limit int, expected func(int) float64) (depth 
 			// A transition from reasoning to predictable code can make a
 			// whole block profitable before the first position has been relearnt.
 			maxInterval = 2 * depthProbeInterval
+		} else if treeSpecNodes() >= 4 {
+			// Compact tree speculation runs wide verifies cheaply; keep probe
+			// backoff responsive so switching from prose to code/math recovers quickly.
+			maxInterval = min(maxInterval, 4*depthProbeInterval)
 		}
 		c.probeInterval = min(c.probeInterval*2, maxInterval)
 	}
@@ -156,6 +159,12 @@ func (c *depthController) selected(limit int, expected func(int) float64) int {
 		if ev := expected(n) / c.cost.cost(n); ev > bestEV {
 			best, bestEV = n, ev
 		}
+	}
+	// Under compact tree speculation (where verify width is padded to treeNodes
+	// with zero-extra-SSD-read branches), prevent transient cost jitter from
+	// collapsing draft depth below 4 whenever step-1 acceptance is healthy.
+	if treeNodes := treeSpecNodes(); treeNodes >= 6 && best > 0 && best < 4 && limit >= 4 && c.acc.acceptance(1) >= 0.25 {
+		best = min(4, limit)
 	}
 	return best
 }

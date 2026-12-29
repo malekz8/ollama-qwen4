@@ -254,6 +254,131 @@ func (p *PLE) hashesCPU(inputIDs []int32, history []int64, B, L int, cfg *Config
 // Forward implements the published Engram dataflow against the checkpoint's
 // fused four-stream projections and split embedding table.
 func (p *PLE) Forward(hidden *mlx.Array, b *batch.Batch, tokens engramState, cfg *Config) *mlx.Array {
+	return p.forwardTree(hidden, b, tokens, nil, nil, -1, cfg)
+}
+
+func (p *PLE) hashesTreeCPU(inputIDs []int32, history []int64, sched *nn.TreeSchedule, cfg *Config) []int32 {
+	width := int(cfg.NGramSize - 1)
+	heads := int((cfg.NGramSize - 1) * cfg.HeadsPerNGram)
+	eos := cfg.EOSTokenID
+	tLen := len(sched.Parents)
+	out := make([]int32, tLen*heads)
+	shifts := make([]int64, cfg.NGramSize)
+	for node := range tLen {
+		path := sched.PathTo(node)
+		pLen := len(path)
+		hitEOS := false
+		for k := range int(cfg.NGramSize) {
+			var v int64
+			if k < pLen {
+				v = int64(inputIDs[path[pLen-1-k]])
+			} else {
+				hIdx := width - (k - pLen + 1)
+				if hIdx >= 0 && hIdx < len(history) {
+					v = history[hIdx]
+				} else {
+					v = eos
+				}
+			}
+			if k > 0 {
+				if v == eos {
+					hitEOS = true
+				}
+				if hitEOS {
+					v = eos
+				}
+			}
+			shifts[k] = v
+		}
+		base := node * heads
+		head := 0
+		for ngram := int32(2); ngram <= cfg.NGramSize; ngram++ {
+			mix := shifts[0] * p.hostMultipliers[0]
+			for k := int32(1); k < ngram; k++ {
+				mix ^= shifts[k] * p.hostMultipliers[k]
+			}
+			for range cfg.HeadsPerNGram {
+				mod := p.hostHeadVocabs[head]
+				rem := mix % mod
+				if rem < 0 {
+					rem += mod
+				}
+				out[base+head] = int32(rem + p.hostHeadOffsets[head])
+				head++
+			}
+		}
+	}
+	return out
+}
+
+func (p *PLE) hashesTree(b *batch.Batch, history *mlx.Array, sched *nn.TreeSchedule, cfg *Config) (*mlx.Array, *mlx.Array) {
+	tokens := b.InputIDs.AsType(mlx.DTypeInt64)
+	joined := mlx.Concatenate([]*mlx.Array{history, tokens}, 1) // [1, width+T]
+	width := int(cfg.NGramSize - 1)
+	tLen := len(sched.Parents)
+	shifts := make([]*mlx.Array, cfg.NGramSize)
+	eos := mlx.FromValues([]int64{cfg.EOSTokenID}, 1)
+	for k := range int(cfg.NGramSize) {
+		idx := make([]int32, tLen)
+		for node := range tLen {
+			path := sched.PathTo(node)
+			if k < len(path) {
+				idx[node] = int32(width + path[len(path)-1-k])
+			} else {
+				idx[node] = int32(width - (k - len(path) + 1))
+			}
+		}
+		shifts[k] = joined.TakeAxis(mlx.FromValues(idx, tLen), 1)
+		for prev := 1; prev <= k; prev++ {
+			shifts[k] = mlx.Where(shifts[prev].Equal(eos), eos, shifts[k])
+		}
+	}
+	hashes := make([]*mlx.Array, 0, (cfg.NGramSize-1)*cfg.HeadsPerNGram)
+	head := 0
+	for ngram := int32(2); ngram <= cfg.NGramSize; ngram++ {
+		multiplier := mlx.Take(p.LayerMultipliers, mlx.FromValue(0), 0)
+		mix := mlx.Mul(shifts[0], multiplier)
+		for k := int32(1); k < ngram; k++ {
+			multiplier = mlx.Take(p.LayerMultipliers, mlx.FromValue(int(k)), 0)
+			mix = mix.BitwiseXor(mlx.Mul(shifts[k], multiplier))
+		}
+		for range cfg.HeadsPerNGram {
+			modulus := mlx.Take(p.HeadVocabSizes, mlx.FromValue(head), 0)
+			hashes = append(hashes, mix.Remainder(modulus))
+			head++
+		}
+	}
+	return mlx.Add(mlx.Stack(hashes, 2), p.HeadOffsets), tokens
+}
+
+func (p *PLE) treeConv(convHistory, convInput *mlx.Array, sched *nn.TreeSchedule, cfg *Config) *mlx.Array {
+	tLen := len(sched.Parents)
+	kSize := int(cfg.PLEConvKernelSize)
+	dilation := int(cfg.NGramSize)
+	tailLen := convHistory.Dim(1)
+	combined := mlx.Concatenate([]*mlx.Array{convHistory, convInput}, 1) // [1, tailLen+T, C]
+	// p.Conv.Weight is [C, K, 1] -> [1, K, C] for depthwise dot along axis 1.
+	w := p.Conv.Weight.Squeeze(2).Transpose(1, 0).ExpandDims(0).AsType(convInput.DType())
+	outs := make([]*mlx.Array, tLen)
+	for node := range tLen {
+		path := sched.PathTo(node)
+		pLen := len(path)
+		idx := make([]int32, kSize)
+		for tap := range kSize {
+			back := (kSize - 1 - tap) * dilation
+			if back < pLen {
+				idx[tap] = int32(tailLen + path[pLen-1-back])
+			} else {
+				idx[tap] = int32(tailLen - (back - pLen + 1))
+			}
+		}
+		win := combined.TakeAxis(mlx.FromValues(idx, kSize), 1) // [1, K, C]
+		outs[node] = mlx.Sum(mlx.Mul(win, w), 1, true)          // [1, 1, C]
+	}
+	return mlx.Concatenate(outs, 1) // [1, T, C]
+}
+
+func (p *PLE) forwardTree(hidden *mlx.Array, b *batch.Batch, tokens engramState, sched *nn.TreeSchedule, pending *treePendingCommit, layerIdx int, cfg *Config) *mlx.Array {
 	dims := hidden.Dims()
 	B, L := int32(dims[0]), int32(dims[1])
 	streams := mlx.Reshape(hidden, B, L, cfg.HCCount, cfg.HiddenSize)
@@ -263,14 +388,23 @@ func (p *PLE) Forward(hidden *mlx.Array, b *batch.Batch, tokens engramState, cfg
 		if histCPU := tokens.getCPU(b); len(histCPU) == int(B)*int(cfg.NGramSize-1) {
 			inIDs := b.InputIDs.AsType(mlx.DTypeInt32).Ints()
 			heads := int((cfg.NGramSize - 1) * cfg.HeadsPerNGram)
-			hashIDs := p.hashesCPU(inIDs, histCPU, int(B), int(L), cfg)
+			var hashIDs []int32
+			if sched != nil {
+				hashIDs = p.hashesTreeCPU(inIDs, histCPU, sched, cfg)
+			} else {
+				hashIDs = p.hashesCPU(inIDs, histCPU, int(B), int(L), cfg)
+			}
 			embeddings = p.hostEmbedding.lookupIDs(hashIDs, []int{int(B), int(L), heads})
 			inputIDs = b.InputIDs.AsType(mlx.DTypeInt64)
 		}
 	}
 	if embeddings == nil {
 		var hashes *mlx.Array
-		hashes, inputIDs = p.hashes(b, tokens.get(b), cfg)
+		if sched != nil {
+			hashes, inputIDs = p.hashesTree(b, tokens.get(b), sched, cfg)
+		} else {
+			hashes, inputIDs = p.hashes(b, tokens.get(b), cfg)
+		}
 		embeddings = p.lookup(hashes)
 	}
 	embeddings = mlx.Reshape(embeddings, B, L, cfg.HiddenSize)
@@ -287,9 +421,20 @@ func (p *PLE) Forward(hidden *mlx.Array, b *batch.Batch, tokens engramState, cfg
 	convInput := p.NormConv.Forward(value, cfg.RMSNormEps)
 	convInput = mlx.Reshape(convInput, B, L, cfg.HCCount*cfg.HiddenSize)
 	convHistory := tokens.getConvHistory(b, convInput.DType())
-	conv := p.Conv.Forward(mlx.Concatenate([]*mlx.Array{convHistory, convInput}, 1))
+	var conv *mlx.Array
+	if sched != nil {
+		conv = p.treeConv(convHistory, convInput, sched, cfg)
+	} else {
+		conv = p.Conv.Forward(mlx.Concatenate([]*mlx.Array{convHistory, convInput}, 1))
+	}
 	conv = mlx.Reshape(mlx.SiLU(conv), B, L, cfg.HCCount, cfg.HiddenSize)
 
-	tokens.put(b, inputIDs, convInput)
+	if sched != nil {
+		if pending != nil && layerIdx >= 0 {
+			pending.recordPLE(layerIdx, inputIDs, convInput)
+		}
+	} else {
+		tokens.put(b, inputIDs, convInput)
+	}
 	return mlx.Reshape(mlx.Add(value, conv), B, L, cfg.HCCount*cfg.HiddenSize).AsType(hidden.DType())
 }

@@ -4,21 +4,26 @@
   </a>
 </p>
 
-> **This is an unofficial fork** of Ollama v0.40.17 that runs **Qwen4-35B-A3B** (MoE, ~3B active; the unsloth
-> MLX 4-bit export) on a 16 GB Apple-silicon Mac. It keeps only part of the experts in RAM and streams the rest
-> from the SSD. The model code is in [`mlxrunner/model/qwen4_exp`](mlxrunner/model/qwen4_exp) and the importer in
+> **This is an unofficial fork** of Ollama v0.40.17 (branch `qwen4-vision`) optimized for **Qwen4-35B-A3B**
+> (MoE, ~3B active; 4-bit MLX export) on a **16 GB Apple Silicon Mac (M5, Metal 4)**. It keeps hot experts in
+> unified RAM, streams cold experts from NVMe SSD via a 16-reader pool, and accelerates decode with MTP/DFlash2
+> tree & closed-loop KL-optimal speculative decoding. The model code lives in
+> [`mlxrunner/model/qwen4_exp`](mlxrunner/model/qwen4_exp) and the importer in
 > [`create/qwen4_exp.go`](create/qwen4_exp.go).
 >
-> - **Speed and quality:** the 4-bit weights measure KLD 0.021 against the official bf16 model. The SSD expert
->   cache and MTP speculative decoding (with the Dec 7 MTP update as a Q5_K file and slack acceptance 0.3) keep the
->   total under 0.05 at about 17 tok/s sampled. The latest commit (`3c3ee7e`) reports 30.65 tok/s at KLD ≤ 0.05
->   with presorted GatherQMM and a 16-reader NVMe plan. Measurements and settings are in
->   [runs/NOTES-qwen4.md](runs/NOTES-qwen4.md), and the KLD tool is [`cmd/qwen4-kld`](cmd/qwen4-kld).
-> - **Install:** [`install/install.sh`](install/install.sh) installs the build as a login service on port 11435,
->   beside the stock Ollama app. Its `QWEN4_*` options (expert budget, prefetch, MTP file, slack, LoRA) are listed
->   at the top of the script.
-> - **Inkling:** this fork grew out of the Inkling-2-Mini SSD-expert fork, and Inkling still runs here. Its docs
->   are in [REPORT.md](REPORT.md), [INKLING.md](INKLING.md) and [PREFETCH-DESIGN.md](PREFETCH-DESIGN.md).
+> - **Verified Speed, RAM & Quality (16 GB M5, `:11510` service with `pi` + `unbound14` LoRAs loaded):**
+>   - **Throughput:** **`29.11 mean / 29.09 p50 / 36.48 p95 / 38.89 max tok/s`** (`29.58 tok/s` cold `:11510` smoke).
+>   - **Memory:** **`7.29–7.44 GB`** steady-state `phys_footprint` (`-1.14 to -1.52 GB` lower than prior `8.81 GB`), **`P=1` green** across all 10 benchmark tasks.
+>   - **Fidelity:** **`KLD = 0.01826`** (`ΔNLL = -0.0043`) + **`spec_kld ≈ 0.023`** (**total `≤ 0.05`** vs BF16), `8/8` `bench.py` sanity pass.
+> - **Key Optimizations:**
+>   - Tiered sparse KV cache (`QWEN4_KV=tiered`, CLS-v2 salience eviction + system/user pinning) & fixed tool-call prefix-cache hits.
+>   - Presorted `GatherQMM`, 16-reader NVMe streaming, per-layer slot plans (`QWEN4_SLOT_PLAN`), LFU eviction, and draft-row tau stepping (`QWEN4_DRAFT_TAU`, `QWEN4_DRAFT_TAU_STEP`, `QWEN4_DRAFT_ROUGH`).
+>   - Closed-loop KKT KL-optimal speculation (`QWEN4_KL_MU`, `QWEN4_KL_TARGET`), tree verification (`mlxrunner/speculate_tree.go`, `tree_verify.go`), restricted draft vocab (`QWEN4_DRAFT_VOCAB`), DFlash2 support, and multi-LoRA runtime merging (`QWEN4_LORA`).
+> - **Install:** [`install/install-qwen4.sh`](install/install-qwen4.sh) installs the standalone Qwen4-only login
+>   service (`com.locallama.ollama-qwen4`) on `127.0.0.1:11510` alongside stock Ollama (`:11434`) and Inkling
+>   (`:11435`), with a 5 s CRITICAL memory-pressure runner watchdog. See the script header for all `QWEN4_*`
+>   options, [runs/NOTES-qwen4.md](runs/NOTES-qwen4.md) for measurements, and [`cmd/qwen4-kld`](cmd/qwen4-kld) for
+>   exact KLD verification.
 >
 > Not affiliated with Ollama, Qwen/Alibaba or Thinking Machines. Below is Ollama's upstream README.
 # Ollama

@@ -7,6 +7,7 @@ import (
 	"math"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/ollama/ollama/mlx"
@@ -21,7 +22,11 @@ import (
 // verification compares against them, so the output (greedy or sampled with
 // standard acceptance) is unchanged; drafts can only miss the tokens outside
 // the list. off or empty: the full head.
-const envDraftVocab = "OLLAMA_QWEN4_DRAFT_VOCAB"
+const (
+	envDraftVocab      = "OLLAMA_QWEN4_DRAFT_VOCAB"
+	envDraftVocabLimit = "OLLAMA_QWEN4_DRAFT_VOCAB_LIMIT"
+	envDraftVocabBits  = "OLLAMA_QWEN4_DRAFT_VOCAB_BITS"
+)
 
 // draftVocabHead is lm_head restricted to IDs (exported fields: mlx.Collect
 // keeps the arrays).
@@ -51,22 +56,65 @@ func loadDraftVocabIDs(path string, vocab int) ([]int32, error) {
 	if len(ids) == 0 || ids[0] < 0 {
 		return nil, fmt.Errorf("%s: no token ids in [0, %d)", path, vocab)
 	}
+	// Optional cap via OLLAMA_QWEN4_DRAFT_VOCAB_LIMIT (e.g. 16384): keeps lowest-ID
+	// (highest-frequency BPE) tokens plus all special tokens >= 248000, padded to 32.
+	if rawLim := strings.TrimSpace(os.Getenv(envDraftVocabLimit)); rawLim != "" {
+		if lim, err := strconv.Atoi(rawLim); err == nil && lim > 0 && lim < len(ids) {
+			var specials []int32
+			var regular []int32
+			for _, id := range ids {
+				if id >= 248000 {
+					specials = append(specials, id)
+				} else {
+					regular = append(regular, id)
+				}
+			}
+			keepReg := max(0, lim-len(specials))
+			if keepReg > len(regular) {
+				keepReg = len(regular)
+			}
+			trimmed := make([]int32, 0, keepReg+len(specials))
+			trimmed = append(trimmed, regular[:keepReg]...)
+			trimmed = append(trimmed, specials...)
+			slices.Sort(trimmed)
+			ids = trimmed
+		}
+	}
 	return ids, nil
 }
 
-// restrictHead returns head's rows ids as a new projection.
+// restrictHead returns head's rows ids as a new projection. If
+// OLLAMA_QWEN4_DRAFT_VOCAB_BITS=4 is set, requantizes ONLY this drafter-side
+// lm_head slice to 4-bit g64 affine (target m.LMHead remains 100% untouched).
 func restrictHead(head nn.LinearLayer, ids []int32) (nn.LinearLayer, error) {
 	at := mlx.FromValues(ids, len(ids))
+	wantBits := 0
+	if rawB := strings.TrimSpace(os.Getenv(envDraftVocabBits)); rawB != "" {
+		if b, err := strconv.Atoi(rawB); err == nil && (b == 4 || b == 8) {
+			wantBits = b
+		}
+	}
 	switch h := head.(type) {
 	case *nn.QuantizedLinear:
 		if h.Bias != nil || h.GlobalScale != nil {
 			return nil, fmt.Errorf("lm_head with bias or global scale")
 		}
-		r := &nn.QuantizedLinear{Weight: h.Weight.TakeAxis(at, 0), Scales: h.Scales.TakeAxis(at, 0),
+		w := h.Weight.TakeAxis(at, 0)
+		s := h.Scales.TakeAxis(at, 0)
+		var qb *mlx.Array
+		if h.QBiases != nil {
+			qb = h.QBiases.TakeAxis(at, 0)
+		}
+		if wantBits == 4 && h.Bits > 4 && h.Mode == "affine" {
+			deq := mlx.Dequantize(w, s, qb, h.GroupSize, h.Bits, h.Mode, nil)
+			wq, sq, bq := mlx.Quantize(deq, 64, 4, "affine")
+			mlx.Eval(wq, sq, bq)
+			return &nn.QuantizedLinear{Weight: wq, Scales: sq, QBiases: bq, GroupSize: 64, Bits: 4, Mode: "affine"}, nil
+		}
+		r := &nn.QuantizedLinear{Weight: w, Scales: s, QBiases: qb,
 			GroupSize: h.GroupSize, Bits: h.Bits, Mode: h.Mode}
 		evals := []*mlx.Array{r.Weight, r.Scales}
-		if h.QBiases != nil {
-			r.QBiases = h.QBiases.TakeAxis(at, 0)
+		if r.QBiases != nil {
 			evals = append(evals, r.QBiases)
 		}
 		mlx.Eval(evals...)
@@ -83,10 +131,10 @@ func restrictHead(head nn.LinearLayer, ids []int32) (nn.LinearLayer, error) {
 }
 
 // enableDraftVocab builds the restricted drafter head from
-// OLLAMA_QWEN4_DRAFT_VOCAB, if set.
+// OLLAMA_QWEN4_DRAFT_VOCAB, if set (used by both MTP and external DFlash/DFlash2).
 func (m *Model) enableDraftVocab() error {
 	path := strings.TrimSpace(os.Getenv(envDraftVocab))
-	if path == "" || strings.EqualFold(path, "off") || m.MTP == nil {
+	if path == "" || strings.EqualFold(path, "off") || (m.MTP == nil && dflashDirFromEnv() == "") {
 		return nil
 	}
 	return m.setDraftVocab(path)

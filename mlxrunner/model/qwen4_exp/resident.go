@@ -3,6 +3,7 @@ package qwen4_exp
 import (
 	"log/slog"
 	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -52,12 +53,20 @@ func ResidentBytes(m *manifest.Manifest) (int64, bool) {
 	if err != nil {
 		slog.Warn("qwen4 ResidentBytes: invalid embedding mode; assuming ram", "error", err)
 	}
-	mtpReplacePath := mtpFilePathFromEnv()
-	var mtpFileBytes int64
+	var draftFileBytes int64
 	mtpReplaced := false
-	if mtpReplacePath != "" {
+	if dfDir := dflashDirFromEnv(); dfDir != "" {
+		weightsPath := filepath.Join(dfDir, "model.safetensors")
+		if info, err := os.Stat(weightsPath); err == nil {
+			draftFileBytes = info.Size()
+			mtpReplaced = true
+		} else {
+			slog.Warn("qwen4 ResidentBytes: could not stat DFlash weights; skipping manifest MTP size", "path", weightsPath, "error", err)
+			mtpReplaced = true
+		}
+	} else if mtpReplacePath := mtpFilePathFromEnv(); mtpReplacePath != "" {
 		if info, err := os.Stat(mtpReplacePath); err == nil {
-			mtpFileBytes = info.Size()
+			draftFileBytes = info.Size()
 			mtpReplaced = true
 		} else {
 			slog.Warn("qwen4 ResidentBytes: could not stat MTP replacement file; using manifest MTP size", "path", mtpReplacePath, "error", err)
@@ -77,7 +86,7 @@ func ResidentBytes(m *manifest.Manifest) (int64, bool) {
 		resident += layer.Size
 	}
 	if mtpReplaced {
-		resident += mtpFileBytes
+		resident += draftFileBytes
 	}
 	return resident + budgetBytes + int64(mlxCacheMB)<<20, true
 }

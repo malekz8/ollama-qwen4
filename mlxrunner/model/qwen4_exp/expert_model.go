@@ -82,6 +82,7 @@ func (m *Model) LogRequestStats() {
 // host-mapped PLE tables (the runner calls it on shutdown, after the weights
 // are freed).
 func (m *Model) Close() {
+	m.DiscardTreeVerify()
 	if m.experts != nil {
 		slog.Info("Qwen expert cache totals", "stats", m.experts.Stats())
 		m.experts.Close()

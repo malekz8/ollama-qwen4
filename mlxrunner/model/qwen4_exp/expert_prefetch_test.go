@@ -25,6 +25,70 @@ func TestParsePrefetchConfig(t *testing.T) {
 	if _, err := prefetchConfigFromEnv(); err == nil {
 		t.Fatal("N 0 was accepted")
 	}
+	t.Setenv(envPrefetchN, "6")
+	t.Setenv(envPrefetchMargin, "1.35")
+	if cfg, err := prefetchConfigFromEnv(); err != nil || cfg.Margin != 1.35 || cfg.String() != "router:6:m1.35" {
+		t.Fatalf("margin parse: %+v %v", cfg, err)
+	}
+	t.Setenv(envPrefetchMargin, "0")
+	if _, err := prefetchConfigFromEnv(); err == nil {
+		t.Fatal("margin 0 was accepted")
+	}
+}
+
+func TestPrefetchMarginFilter(t *testing.T) {
+	// Row 0 top-3 normalized weights: 0.556, 0.333, 0.111
+	probs := []float32{0.5, 0.3, 0.1, 0.05, 0.03, 0.02}
+	cfg := defaultExpertCacheConfig()
+	cfg.Mode, cfg.Tau = expertModeThreshold, 0.25
+	c := &expertCache{cfg: cfg, experts: 6, topK: 3}
+
+	// Margin 1.0: effTau=0.25 -> keeps experts 0 (0.556) and 1 (0.333).
+	p1 := newPrefetcher(c, prefetchConfig{Predictor: prefetchTau, N: 3, Margin: 1.0, MaxRows: 8}, 2)
+	if got, _ := p1.rank(probs, 1, 1); !slices.Equal(got, []int{0, 1}) {
+		t.Fatalf("margin 1.0: got %v, want [0 1]", got)
+	}
+
+	// Margin 1.5: effTau=0.375 -> trims borderline expert 1 (0.333), keeps only expert 0 (0.556).
+	p2 := newPrefetcher(c, prefetchConfig{Predictor: prefetchTau, N: 3, Margin: 1.5, MaxRows: 8}, 2)
+	if got, _ := p2.rank(probs, 1, 1); !slices.Equal(got, []int{0}) {
+		t.Fatalf("margin 1.5: got %v, want [0]", got)
+	}
+
+	// Large margin caps effTau at 1.0 -> prefetches nothing.
+	p3 := newPrefetcher(c, prefetchConfig{Predictor: prefetchTau, N: 3, Margin: 5.0, MaxRows: 8}, 2)
+	if got, _ := p3.rank(probs, 1, 1); len(got) != 0 {
+		t.Fatalf("margin 5.0: got %v, want empty", got)
+	}
+}
+
+func TestParseExactBoundaryLayers(t *testing.T) {
+	for _, tc := range []struct {
+		in          string
+		first, last int
+		wantFmt     string
+	}{
+		{"0", 0, 0, "0"},
+		{"off", 0, 0, "0"},
+		{"1", 1, 1, "1"},
+		{"2", 2, 2, "2"},
+		{"1:0", 1, 0, "1:0"},
+		{"2:1", 2, 1, "2:1"},
+		{"0:2", 0, 2, "0:2"},
+	} {
+		f, l, err := parseExactBoundaryLayers(tc.in)
+		if err != nil || f != tc.first || l != tc.last {
+			t.Fatalf("%q: got (%d, %d, %v), want (%d, %d, nil)", tc.in, f, l, err, tc.first, tc.last)
+		}
+		if got := formatExactBoundaryLayers(f, l); got != tc.wantFmt {
+			t.Fatalf("format(%d, %d) = %q, want %q", f, l, got, tc.wantFmt)
+		}
+	}
+	for _, bad := range []string{"-1", "1:-1", "abc", "1:2:3"} {
+		if _, _, err := parseExactBoundaryLayers(bad); err == nil {
+			t.Fatalf("expected error for %q", bad)
+		}
+	}
 }
 
 // The look-ahead ranking: the tau predictor reads each row's predicted

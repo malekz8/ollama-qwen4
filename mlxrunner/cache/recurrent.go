@@ -297,4 +297,14 @@ func (c *RecurrentCache) Free() {
 	c.snapshots = pendingSnapshots{}
 }
 
+// CommitTree replaces the live recurrent state with the exact state at the
+// accepted leaf of a speculative verification tree and advances offset by
+// acceptedLen. No replay is required.
+func (c *RecurrentCache) CommitTree(convState, deltaState *mlx.Array, acceptedLen int) {
+	c.convState = c.setState(c.convState, convState)
+	c.deltaState = c.setState(c.deltaState, deltaState)
+	c.needsCompact = false
+	c.offset += acceptedLen
+}
+
 func (c *RecurrentCache) Offset() int { return c.offset }

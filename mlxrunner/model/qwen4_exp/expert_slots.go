@@ -149,13 +149,13 @@ func (s *expertSlots) forward(m *sparseMoE, xFlat, indices, scores *mlx.Array, a
 	misses, dropped := 0, 0
 	var droppedMass float64
 	threshold := c.cfg.Mode == expertModeThreshold
-	// Protect the first N and last N boundary layers (e.g. L0, L1, L38, L39)
-	// on row 0 (real committed tokens) when the model has interior layers left
-	// (2*N < L), while still letting speculative draft rows 1..k use DRAFT_TAU
-	// so verify forwards don't thrash SSD on throwaway draft proposals.
+	// Protect the first N and last M boundary layers (e.g. "2" -> L0, L1, L38,
+	// L39; "1:0" -> L0 only) on row 0 (real committed tokens) when the model has
+	// interior layers left (N+M < L), while still letting speculative draft rows
+	// 1..k use DRAFT_TAU so verify forwards don't thrash SSD on throwaway drafts.
 	boundaryExact := false
-	if b := c.cfg.ExactBoundaryLayers; b > 0 && 2*b < len(c.layers) {
-		if s.layer < b || s.layer >= len(c.layers)-b {
+	if firstB, lastB := c.cfg.ExactBoundaryLayers, c.cfg.ExactBoundaryTail; (firstB > 0 || lastB > 0) && firstB+lastB < len(c.layers) {
+		if s.layer < firstB || s.layer >= len(c.layers)-lastB {
 			boundaryExact = true
 		}
 	}
@@ -191,7 +191,7 @@ func (s *expertSlots) forward(m *sparseMoE, xFlat, indices, scores *mlx.Array, a
 		if verify && row > 0 {
 			r := keep[row*k : (row+1)*k]
 			copy(base, r)
-			c.verify.extra[row] += draftKeep(c.cfg.DraftRows.forRow(row), ids[row*k:(row+1)*k], norm, resident[row*k:(row+1)*k], base, loaded, used, r)
+			c.verify.extra[row] += draftKeep(c.verify.rowPolicy(c.cfg.DraftRows, row), ids[row*k:(row+1)*k], norm, resident[row*k:(row+1)*k], base, loaded, used, r)
 		}
 		for j := range k {
 			p := row*k + j

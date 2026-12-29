@@ -75,6 +75,10 @@ func loadFullAttention(linears model.LinearFactory, tensors map[string]*mlx.Arra
 }
 
 func (a *fullAttention) Forward(x *mlx.Array, b *batch.Batch, c, side cache.Layer, ropePositions, cos, sin *mlx.Array, cfg *Config) *mlx.Array {
+	return a.forwardTree(x, b, c, side, ropePositions, cos, sin, nil, nil, -1, cfg)
+}
+
+func (a *fullAttention) forwardTree(x *mlx.Array, b *batch.Batch, c, side cache.Layer, ropePositions, cos, sin *mlx.Array, sched *nn.TreeSchedule, pending *treePendingCommit, layerIdx int, cfg *Config) *mlx.Array {
 	dims := x.Dims()
 	B, L := int32(dims[0]), int32(dims[1])
 
@@ -106,6 +110,35 @@ func (a *fullAttention) Forward(x *mlx.Array, b *batch.Batch, c, side cache.Laye
 	}
 	q = applyQwenRoPE(q, cos, sin, cfg.RopeDim)
 	k = applyQwenRoPE(k, cos, sin, cfg.RopeDim)
+
+	if sched != nil {
+		_, rawIndexK := a.Indexer.forwardWithProj(x, idxProj, cos, sin, cfg, false)
+		fullK, fullV := k, v
+		before := 0
+		if c != nil {
+			if attn, ok := c.(cache.Attention); ok {
+				hasCached := true
+				if oc, ok := c.(interface{ Offset() int }); ok {
+					hasCached = oc.Offset() > 0
+				}
+				if hasCached {
+					if hist := attn.View(b); hist != nil && hist.K() != nil && hist.K().Dim(2) > 0 {
+						before = hist.K().Dim(2)
+						fullK = mlx.Concatenate([]*mlx.Array{hist.K(), k}, 2)
+						fullV = mlx.Concatenate([]*mlx.Array{hist.V(), v}, 2)
+					}
+				}
+			}
+		}
+		if pending != nil && layerIdx >= 0 {
+			pending.recordAttn(layerIdx, k, v, rawIndexK, ropePositions)
+		}
+		mask := nn.TreeAttentionMask(before, sched, q.DType())
+		out := mlx.FastScaledDotProductAttention(q, fullK, fullV, cfg.Scale, mlx.FastSDPANoWindow, "array", mask)
+		out = mlx.Reshape(mlx.Transpose(out, 0, 2, 1, 3), B, L, cfg.NumAttentionHeads*cfg.HeadDim)
+		out = mlx.Mul(out, mlx.Sigmoid(gate))
+		return a.LoRA.applyOutput(a.OProj.Forward(out), out, b)
+	}
 
 	// Skip indexQ norm/transpose/RoPE whenever all sequences in the batch fit
 	// within IndexerBudget (attend runs dense SDPA and never reads indexQ).
@@ -218,12 +251,16 @@ func (a *attentionIndexer) forwardWithProj(x, projected, cos, sin *mlx.Array, cf
 // input is the channel-major [B][3][L] layout used by the vision path.
 func canonicalRopePositionRows(b *batch.Batch, L int32, mrope []int32) *mlx.Array {
 	B := len(b.SeqOffsets)
+	sched := nn.BatchTree(b)
 	rows := make([]int32, B*int(L)*3)
 	for r, base := range b.SeqOffsets {
 		for i := range int(L) {
 			row := (r*int(L) + i) * 3
 			if mrope == nil {
 				p := base + int32(i)
+				if sched != nil && B == 1 && int(L) == len(sched.Depths) {
+					p = base + int32(sched.Depths[i])
+				}
 				rows[row], rows[row+1], rows[row+2] = p, p, p
 				continue
 			}

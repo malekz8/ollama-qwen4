@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"fmt"
 	"log/slog"
+	"math"
 	"os"
 	"slices"
 	"strconv"
@@ -72,8 +73,9 @@ func (p prefetchPredictor) String() string {
 }
 
 const (
-	envPrefetch  = "OLLAMA_QWEN4_PREFETCH"
-	envPrefetchN = "OLLAMA_QWEN4_PREFETCH_N"
+	envPrefetch       = "OLLAMA_QWEN4_PREFETCH"
+	envPrefetchN      = "OLLAMA_QWEN4_PREFETCH_N"
+	envPrefetchMargin = "OLLAMA_QWEN4_PREFETCH_MARGIN"
 )
 
 func parsePrefetchPredictor(s string) (prefetchPredictor, error) {
@@ -92,6 +94,10 @@ type prefetchConfig struct {
 	Predictor prefetchPredictor
 	// N bounds the experts predicted per row.
 	N int
+	// Margin scales the prefetch threshold (tau * Margin) in prefetchTau mode
+	// (default 1.0). Values > 1.0 filter out borderline predicted experts to
+	// reduce wasted SSD reads under tighter expert cache budgets.
+	Margin float64
 	// MaxRows: forwards with more token rows than this do not predict
 	// (prefill reads most experts anyway); decode and verify forwards do.
 	MaxRows int
@@ -101,12 +107,15 @@ type prefetchConfig struct {
 // for experts under 4 MB (Qwen 4's are 1.9 MB). MaxRows=12 keeps deep MTP
 // verify rounds (up to 11 drafts) prefetching instead of silently dropping out.
 func defaultPrefetchConfig() prefetchConfig {
-	return prefetchConfig{Predictor: prefetchTau, N: 8, MaxRows: 12}
+	return prefetchConfig{Predictor: prefetchTau, N: 8, Margin: 1.0, MaxRows: 12}
 }
 
 func (p prefetchConfig) String() string {
 	if p.Predictor == prefetchOff {
 		return "off"
+	}
+	if p.Margin > 0 && p.Margin != 1.0 {
+		return fmt.Sprintf("%s:%d:m%g", p.Predictor, p.N, p.Margin)
 	}
 	return fmt.Sprintf("%s:%d", p.Predictor, p.N)
 }
@@ -127,6 +136,13 @@ func prefetchConfigFrom(getenv func(string) string) (prefetchConfig, error) {
 			return cfg, fmt.Errorf("%s=%q: want an integer >= 1", envPrefetchN, v)
 		}
 		cfg.N = n
+	}
+	if v := strings.TrimSpace(getenv(envPrefetchMargin)); v != "" && !strings.EqualFold(v, "off") {
+		m, err := strconv.ParseFloat(v, 64)
+		if err != nil || math.IsNaN(m) || math.IsInf(m, 0) || m <= 0 {
+			return cfg, fmt.Errorf("%s=%q: want a number > 0", envPrefetchMargin, v)
+		}
+		cfg.Margin = m
 	}
 	return cfg, nil
 }
@@ -247,13 +263,17 @@ func (p *prefetcher) rank(probs []float32, rows, t int) (want []int, protect []b
 			sum += float64(prob[x])
 		}
 		tau := c.fetchTau(row)
+		effTau := tau
+		if tau > 0 && tau < 1 && p.cfg.Margin > 0 {
+			effTau = min(1.0, tau*p.cfg.Margin)
+		}
 		n := 0
 		for _, x := range order[:k] {
 			if n == p.cfg.N {
 				break
 			}
 			w := float64(prob[x]) / max(sum, 1e-30)
-			if tau > 0 && (tau >= 1 || w < tau) {
+			if effTau > 0 && (effTau >= 1 || w < effTau) {
 				continue
 			}
 			best[x] = max(best[x], w)

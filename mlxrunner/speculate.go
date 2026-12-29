@@ -3,6 +3,7 @@ package mlxrunner
 import (
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"time"
 
 	"github.com/ollama/ollama/mlx"
@@ -111,6 +112,7 @@ type speculationSession struct {
 	// fixedDepth holds limit for the whole request, bypassing the depth controller.
 	fixedDepth         bool
 	failedVerification bool
+	treeRNG            *rand.Rand
 
 	// Cost sampling: each round's wall time (start to next start, spanning the
 	// next emit's sync) is attributed to its draft depth only when the depth
@@ -138,8 +140,16 @@ func (s *speculation) open(request request, layout []any) *speculationSession {
 		if s.depth.block {
 			spec.depth = s.depth.forBlock()
 		} else if _, ok := s.draft.(model.BlockSelector); ok {
-			spec.limit, spec.fixedDepth = dflash2Depth, true
+			lim := dflash2Depth
+			if dl := s.drafter.draftLimit(); dl > 0 && dl < lim {
+				lim = dl
+			}
+			spec.limit, spec.fixedDepth = lim, true
 			return spec
+		}
+		if treeSpecNodes() >= 4 {
+			spec.depth.probeInterval = depthProbeInterval
+			spec.depth.probeSince = 0
 		}
 		spec.limit = spec.depth.scheduled
 	}
@@ -159,7 +169,10 @@ func (s *speculationSession) beginRound() {
 		draftProfileRound(now.Sub(s.lastRoundStart))
 	}
 	if !s.lastRoundStart.IsZero() && s.roundDrafts >= 0 {
-		if s.roundDrafts == s.prevDrafts {
+		// Require two consecutive same-depth rounds for the initial sample (skipping
+		// first-visit shader-compile transitions); once sampled, allow probe rounds
+		// to refresh the clamped EWMA so a noisy miss cannot trap depth shallow.
+		if s.roundDrafts == s.prevDrafts || s.depth.cost.sampled(s.roundDrafts) {
 			s.depth.cost.observe(s.roundDrafts, now.Sub(s.lastRoundStart))
 		}
 		s.prevDrafts = s.roundDrafts
@@ -260,7 +273,15 @@ func (st *speculativeDecoder) next(remaining int) ([]sampler.Result, error) {
 			// or residual), so cap the draft one below the remaining budget to
 			// land that extra token within it rather than overshooting. At
 			// remaining 1 the cap is 0 and the last token decodes plainly.
-			candidates = s.drafter.propose(st.current.Token, min(s.limit, remaining-1))
+			maxDraft := min(s.limit, remaining-1)
+			if treeNodes := treeSpecNodes(); treeNodes >= 4 && !st.grammar.constraining() {
+				if tm, ok := s.spec.r.Model.(treeVerifyModel); ok && tm.TreeVerifySupported(st.position, treeNodes) {
+					if spineCap := treeNodes - 1; spineCap > 0 && spineCap < maxDraft {
+						maxDraft = spineCap
+					}
+				}
+			}
+			candidates = s.drafter.propose(st.current.Token, maxDraft)
 			mlx.AsyncEval(candidates.Arrays()...)
 		}
 		var accepted, observed int
@@ -457,6 +478,18 @@ func (r *Runner) acceptDrafts(rounds []draftRound) []draftOutcome {
 	outcomes := make([]draftOutcome, len(rounds))
 	if len(rounds) == 0 {
 		return outcomes
+	}
+	if len(rounds) == 1 && !rounds[0].grammar.constraining() {
+		if treeNodes := treeSpecNodes(); treeNodes >= 3 {
+			if tm, ok := r.Model.(treeVerifyModel); ok && tm.TreeVerifySupported(*rounds[0].position, treeNodes) {
+				round := rounds[0]
+				draftIDs := round.candidates.tokens.Ints()
+				if tree := buildCompactTree(round.current.Token.Int(), draftIDs, round.candidates.dist, treeNodes, tm.TreeConvKernelSize()); tree != nil {
+					outcomes[0] = r.acceptDraftTree(round, tm, tree)
+					return outcomes
+				}
+			}
+		}
 	}
 	draftCount := rounds[0].candidates.tokens.Dim(1)
 	owners := make([][]cache.Cache, len(rounds))
@@ -663,14 +696,14 @@ func (r *Runner) acceptDrafts(rounds []draftRound) []draftOutcome {
 					meanKL := round.s.stats.kktKLSum / float64(round.s.stats.kktKLTokens)
 					mu := round.s.stats.kktMuCur
 					switch {
-					case meanKL > target*1.12 || ema > target*1.10:
+					case meanKL > target*1.10 || ema > target*1.10:
 						mu *= 1.15
 					case ema > target:
 						mu *= 1.05
-					case ema < target*0.80 && meanKL < target*0.95:
-						mu *= 0.93
+					case ema < target*0.88 && meanKL < target*0.96:
+						mu *= 0.90
 					}
-					round.s.stats.kktMuCur = min(6.0, max(0.25, mu))
+					round.s.stats.kktMuCur = min(6.0, max(0.12, mu))
 				}
 			}
 		}

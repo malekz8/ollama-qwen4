@@ -78,6 +78,10 @@ type Model struct {
 
 	// auxHiddenLayers taps layer outputs for an external DFlash/DFlash2 drafter.
 	auxHiddenLayers []int
+
+	// treePending holds uncommitted per-layer node tensors from a read-only
+	// tree verification forward until CommitTreePath or DiscardTreeVerify runs.
+	treePending *treePendingCommit
 }
 
 // NewModel validates the publisher config before constructing runtime state.
@@ -221,9 +225,9 @@ func (m *Model) LoadWeights(tensors map[string]*mlx.Array) error {
 		if err := m.enableMTPExperts(); err != nil {
 			return fmt.Errorf("MTP experts: %w", err)
 		}
-		if err := m.enableDraftVocab(); err != nil {
-			return fmt.Errorf("draft vocabulary: %w", err)
-		}
+	}
+	if err := m.enableDraftVocab(); err != nil {
+		return fmt.Errorf("draft vocabulary: %w", err)
 	}
 	m.Vision, err = newVisionAdapter(m.configData, tensors, visionAdapterConfig{
 		HiddenSize:  m.HiddenSize,
@@ -312,7 +316,15 @@ func (m *Model) Forward(b *batch.Batch, caches []cache.Layer) (*mlx.Array, *mlx.
 	hidden := expandStreams(embedding, m.Config)
 	splitMark(&splitTimes.Embed, hidden)
 	tieredBefore := firstTieredOffset(caches)
-	m.observePins(b, caches)
+	sched := nn.BatchTree(b)
+	if sched != nil {
+		m.DiscardTreeVerify()
+		if len(caches) > 0 {
+			m.treePending = newTreePendingCommit(len(m.Layers))
+		}
+	} else {
+		m.observePins(b, caches)
+	}
 	tokens := b.InputIDs.Dim(0) * b.InputIDs.Dim(1)
 	if m.experts != nil {
 		m.experts.beginForward(b.InputIDs.Dim(0), b.InputIDs.Dim(1))
@@ -332,7 +344,7 @@ func (m *Model) Forward(b *batch.Batch, caches []cache.Layer) (*mlx.Array, *mlx.
 				defer temporary.Free()
 				tokens = temporary
 			}
-			hidden = mlx.Add(hidden, layer.PLE.Forward(hidden, b, tokens, m.Config))
+			hidden = mlx.Add(hidden, layer.PLE.forwardTree(hidden, b, tokens, sched, m.treePending, i, m.Config))
 			splitMark(&splitTimes.PLE, hidden)
 		}
 		var c, side cache.Layer
@@ -343,7 +355,7 @@ func (m *Model) Forward(b *batch.Batch, caches []cache.Layer) (*mlx.Array, *mlx.
 			}
 		}
 		hidden = m.layerScope(func() *mlx.Array {
-			return layer.Forward(hidden, b, c, side, ropePositions, ropeCos, ropeSin, m.Config)
+			return layer.forwardTree(hidden, b, c, side, ropePositions, ropeCos, ropeSin, sched, m.treePending, i, m.Config)
 		})
 		if len(m.auxHiddenLayers) > 0 && slices.Contains(m.auxHiddenLayers, i) {
 			features = append(features, meanStreams(hidden, m.Config))
@@ -467,13 +479,17 @@ func (m *Model) loadLayer(linears model.LinearFactory, tensors map[string]*mlx.A
 }
 
 func (l *Layer) Forward(x *mlx.Array, b *batch.Batch, c, side cache.Layer, ropePositions, ropeCos, ropeSin *mlx.Array, cfg *Config) *mlx.Array {
+	return l.forwardTree(x, b, c, side, ropePositions, ropeCos, ropeSin, nil, nil, -1, cfg)
+}
+
+func (l *Layer) forwardTree(x *mlx.Array, b *batch.Batch, c, side cache.Layer, ropePositions, ropeCos, ropeSin *mlx.Array, sched *nn.TreeSchedule, pending *treePendingCommit, layerIdx int, cfg *Config) *mlx.Array {
 	branch, state := l.AttentionConnection.Prepare(x, cfg)
 	splitMark(&splitTimes.AttnPrep, branch)
 	if l.Linear != nil {
-		branch = l.Linear.Forward(branch, b, c, cfg)
+		branch = l.Linear.forwardTree(branch, b, c, sched, pending, layerIdx, cfg)
 		splitMark(&splitTimes.DeltaNet, branch)
 	} else {
-		branch = l.Attention.Forward(branch, b, c, side, ropePositions, ropeCos, ropeSin, cfg)
+		branch = l.Attention.forwardTree(branch, b, c, side, ropePositions, ropeCos, ropeSin, sched, pending, layerIdx, cfg)
 		splitMark(&splitTimes.QSA, branch)
 	}
 	x = l.AttentionConnection.Inject(state, branch, cfg)

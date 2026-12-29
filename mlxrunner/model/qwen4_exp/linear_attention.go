@@ -84,6 +84,10 @@ var linearAttentionOutputGate = mlx.Compile2(
 )
 
 func (a *linearAttention) Forward(x *mlx.Array, b *batch.Batch, c cache.Layer, cfg *Config) *mlx.Array {
+	return a.forwardTree(x, b, c, nil, nil, -1, cfg)
+}
+
+func (a *linearAttention) forwardTree(x *mlx.Array, b *batch.Batch, c cache.Layer, sched *nn.TreeSchedule, pending *treePendingCommit, layerIdx int, cfg *Config) *mlx.Array {
 	dims := x.Dims()
 	B, L := int32(dims[0]), int32(dims[1])
 	valueDim := cfg.LinearNumValueHeads * cfg.LinearValueHeadDim
@@ -105,6 +109,27 @@ func (a *linearAttention) Forward(x *mlx.Array, b *batch.Batch, c cache.Layer, c
 	z = mlx.Reshape(z, B, L, cfg.LinearNumValueHeads, cfg.LinearValueHeadDim)
 
 	convTail := cfg.LinearConvKernelDim - 1
+	if sched != nil {
+		var initConv, initDelta *mlx.Array
+		if recurrent, ok := c.(cache.Recurrent); ok {
+			hist := recurrent.Get(b, x.DType())
+			initConv, initDelta = hist.ConvState(), hist.DeltaState()
+		} else {
+			initConv = mlx.Zeros(x.DType(), int(B), int(convTail), qkv.Dim(2))
+			initDelta = mlx.Zeros(mlx.DTypeFloat32, int(B), int(cfg.LinearNumValueHeads), int(cfg.LinearValueHeadDim), int(cfg.LinearKeyHeadDim))
+		}
+		convOut := nn.TreeCausalConv1D(initConv, qkv, a.Conv, sched, true)
+		out, _ := nn.TreeGatedDelta(convOut, ba, a.DtBias, a.AExp, initDelta, sched)
+		if pending != nil && layerIdx >= 0 {
+			pending.recordDelta(layerIdx, initConv, initDelta, qkv, convOut, ba)
+		}
+		outType := out.DType()
+		out = mlx.RMSNormFn(out, a.NormWeight, cfg.RMSNormEps)
+		out = linearAttentionOutputGate(out.AsType(outType), z)
+		gated := mlx.Reshape(out, B, L, valueDim)
+		return a.LoRA.applyOutput(a.Out.Forward(gated), gated, b)
+	}
+
 	options := []nn.RecurrentOption{nn.WithConvSiLU()}
 	var recurrent cache.Recurrent
 	if value, ok := c.(cache.Recurrent); ok {

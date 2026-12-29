@@ -176,13 +176,37 @@ type candidateSelector struct {
 	TopK        int
 }
 
+// BlockSelectorTopK returns the candidate selector's per-position top-k width.
+func (m *model2) BlockSelectorTopK() int {
+	if m.Selector == nil {
+		return 0
+	}
+	return m.Selector.TopK
+}
+
 // Select implements model.BlockSelector.
 func (m *model2) Select(hidden, logits, anchor *mlx.Array, choose func(ids, scores *mlx.Array) (tokens, probs *mlx.Array)) (tokens, ids, probs *mlx.Array) {
-	s := m.Selector
-	b, length := logits.Dim(0), logits.Dim(1)
-	k := s.TopK
+	k := m.Selector.TopK
 	ids = mlx.TopKIndices(logits, k)
 	unary := logits.TakeAlongAxis(ids, -1)
+	return m.selectFromCandidates(hidden, ids, unary, anchor, choose)
+}
+
+// SelectRestricted runs the candidate selector over compact restricted-vocab
+// logits [B, L, V_sub], mapping local top-k indices back to global token IDs
+// via vocabIDs [V_sub] before codebook lookup and path selection.
+func (m *model2) SelectRestricted(hidden, subLogits, vocabIDs, anchor *mlx.Array, choose func(ids, scores *mlx.Array) (tokens, probs *mlx.Array)) (tokens, ids, probs *mlx.Array) {
+	k := m.Selector.TopK
+	localIDs := mlx.TopKIndices(subLogits, k)
+	unary := subLogits.TakeAlongAxis(localIDs, -1)
+	ids = vocabIDs.TakeAxis(mlx.Flatten(localIDs), 0).Reshape(localIDs.Dims()...)
+	return m.selectFromCandidates(hidden, ids, unary, anchor, choose)
+}
+
+func (m *model2) selectFromCandidates(hidden, ids, unary, anchor *mlx.Array, choose func(ids, scores *mlx.Array) (tokens, probs *mlx.Array)) (tokens, outIDs, probs *mlx.Array) {
+	s := m.Selector
+	b, length := ids.Dim(0), ids.Dim(1)
+	k := s.TopK
 	gates := s.Projection.Forward(hidden)
 
 	// A row's predecessor is the anchor or one of the previous row's candidates,

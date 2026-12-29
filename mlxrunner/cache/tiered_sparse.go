@@ -280,19 +280,14 @@ func (c *TieredKVCache) SparseAttendBlocks(
 		mask = mlx.Concatenate([]*mlx.Array{mask, remMaskArr}, 3)
 	}
 
-	// MLX's sdpa_vector kernel expects B=1 with an array mask; dispatch one
-	// B=1 FastSDPA per query row (L=1 is a single call, L<=8 reuses the
-	// already-gathered kRows/vRows without re-dequantizing).
+	// Dispatch a single batched FastSDPA across all L query rows:
+	//   q is [1, Hq, L, D] -> transpose to [L, Hq, 1, D] to match kRows/vRows
+	//   [L, Hkv, K, D] and mask [L, 1, 1, K], then transpose back to [1, Hq, L, D].
+	// Contiguous keeps the returned [1, Hq, L, D] row-major like the L=1 path.
 	if L == 1 {
 		return mlx.FastScaledDotProductAttention(q, kRows, vRows, scale, mlx.FastSDPANoWindow, "array", mask.AsType(q.DType())), true
 	}
-	outs := make([]*mlx.Array, L)
-	for i := range L {
-		qi := q.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(i, i+1), mlx.Slice())
-		ki := kRows.Slice(mlx.Slice(i, i+1), mlx.Slice(), mlx.Slice(), mlx.Slice())
-		vi := vRows.Slice(mlx.Slice(i, i+1), mlx.Slice(), mlx.Slice(), mlx.Slice())
-		mi := mask.Slice(mlx.Slice(i, i+1), mlx.Slice(), mlx.Slice(), mlx.Slice()).AsType(q.DType())
-		outs[i] = mlx.FastScaledDotProductAttention(qi, ki, vi, scale, mlx.FastSDPANoWindow, "array", mi)
-	}
-	return mlx.Concatenate(outs, 2), true
+	qBatched := mlx.Contiguous(q.Transpose(2, 1, 0, 3), false)
+	outBatched := mlx.FastScaledDotProductAttention(qBatched, kRows, vRows, scale, mlx.FastSDPANoWindow, "array", mask.AsType(q.DType()))
+	return mlx.Contiguous(outBatched.Transpose(2, 1, 0, 3), false), true
 }

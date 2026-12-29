@@ -591,6 +591,39 @@ func sliceLinearRows(l nn.LinearLayer, start, stop int32) nn.LinearLayer {
 
 func (m *Model) BlockParams() (int, int32) { return m.BlockSize, m.MaskTokenID }
 
+// AdaptiveDraftDepth delegates to the target when the target wants adaptive
+// prefix depth (e.g. Qwen 4 with SSD-streamed MoE experts).
+func (m *Model) AdaptiveDraftDepth() bool {
+	if a, ok := m.target.(interface{ AdaptiveDraftDepth() bool }); ok {
+		return a.AdaptiveDraftDepth()
+	}
+	return false
+}
+
+// DraftLimit delegates to the target's optional block draft width cap (e.g.
+// OLLAMA_QWEN4_MAX_DRAFT or mergedRowsMax-1 for SSD-streamed Qwen 4).
+func (m *Model) DraftLimit() int {
+	if lim, ok := m.target.(interface{ BlockDraftLimit() int }); ok {
+		return lim.BlockDraftLimit()
+	}
+	return 0
+}
+
+// UnembedRestricted projects x through the target's restricted draft vocabulary
+// head when the draft shares the target's lm_head and OLLAMA_QWEN4_DRAFT_VOCAB
+// is active.
+func (m *Model) UnembedRestricted(x *mlx.Array) (*mlx.Array, *mlx.Array) {
+	if m.LMHead != nil {
+		return nil, nil
+	}
+	if rt, ok := m.target.(interface {
+		RawLogitsRestricted(*mlx.Array) (*mlx.Array, *mlx.Array)
+	}); ok {
+		return rt.RawLogitsRestricted(x)
+	}
+	return nil, nil
+}
+
 // NewCaches builds the per-layer context caches.
 func (m *Model) NewCaches() []cache.Cache {
 	caches := make([]cache.Cache, len(m.Layers))

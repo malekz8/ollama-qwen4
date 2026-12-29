@@ -46,10 +46,10 @@ func TestTieredSparseAttendMatchesIndexedBlockSDPA(t *testing.T) {
 		k2, v2 := tok.chunk(640, 650)
 		c.UpdateNoHistory(nil, k2, v2)
 
-		// Test both L=1 (decode) and L=4 (speculative verify), with blocks spanning
+		// Test L=1 (decode) and L=2..8 (batched speculative verify), with blocks spanning
 		// bf16 (block 0,1), q4 (blocks 2..7), q8 (blocks 8..13), tail bf16 (blocks 16..19),
 		// plus an invalid -1 entry.
-		for _, L := range []int{1, 4} {
+		for _, L := range []int{1, 2, 4, 6, 7, 8} {
 			qVals := make([]float32, qHeads*L*headDim)
 			for i := range qVals {
 				qVals[i] = float32(math.Sin(float64(i+1)*0.19)) * 0.25
@@ -84,6 +84,18 @@ func TestTieredSparseAttendMatchesIndexedBlockSDPA(t *testing.T) {
 				if d := math.Abs(float64(gf[i] - wf[i])); d > maxDiff {
 					maxDiff = d
 				}
+			}
+			for r := range L {
+				var rMax float64
+				for h := range qHeads {
+					for d := range headDim {
+						idx := ((h * L) + r)*headDim + d
+						if diff := math.Abs(float64(gf[idx] - wf[idx])); diff > rMax {
+							rMax = diff
+						}
+					}
+				}
+				t.Logf("  L=%d row=%d maxDiff=%g", L, r, rMax)
 			}
 			if maxDiff > 5e-3 {
 				t.Fatalf("L=%d: SparseAttendBlocks vs IndexedBlockSDPA maxDiff=%g (>5e-3)", L, maxDiff)

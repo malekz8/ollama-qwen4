@@ -2,6 +2,7 @@ package qwen4_exp
 
 import (
 	"os"
+	"strconv"
 	"strings"
 
 	"github.com/ollama/ollama/mlx"
@@ -46,9 +47,35 @@ func (m *Model) RawLogits(hidden *mlx.Array) *mlx.Array {
 	return m.LMHead.Forward(hidden)
 }
 
-// AdaptiveDraftDepth tells DFlash2 to verify an adaptive prefix of its 7-token
-// block when SSD-streamed MoE experts are active (extra verify rows read more
+// RawLogitsRestricted projects hidden through the restricted draft vocabulary
+// head (OLLAMA_QWEN4_DRAFT_VOCAB) when enabled, returning compact logits
+// [B, L, V_sub] and their global token IDs [V_sub].
+func (m *Model) RawLogitsRestricted(hidden *mlx.Array) (*mlx.Array, *mlx.Array) {
+	if m.DraftVocab == nil {
+		return nil, nil
+	}
+	return m.DraftVocab.Head.Forward(hidden), m.DraftVocab.IDs
+}
+
+// AdaptiveDraftDepth tells DFlash2 to verify an adaptive prefix of its block
+// when SSD-streamed MoE experts are active (extra verify rows read more
 // experts).
 func (m *Model) AdaptiveDraftDepth() bool {
 	return m.experts != nil
+}
+
+// BlockDraftLimit caps DFlash/DFlash2 verify width: honors OLLAMA_QWEN4_MAX_DRAFT
+// when set, and defaults to mergedRowsMax-1 (6 drafts + 1 anchor = 7 rows) when
+// SSD experts are active so verify forwards stay in the bit-exact merged QMV
+// fast path.
+func (m *Model) BlockDraftLimit() int {
+	if v := strings.TrimSpace(os.Getenv(envMaxDraft)); v != "" && !strings.EqualFold(v, "off") {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			return n
+		}
+	}
+	if m.experts != nil {
+		return mergedRowsMax - 1
+	}
+	return 0
 }

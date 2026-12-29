@@ -42,32 +42,39 @@ q4kv_hard="${QWEN4_KV_HARD_REJECT:-$(installed OLLAMA_QWEN4_KV_HARD_REJECT)}"; q
 q4kv_pin="${QWEN4_KV_PIN:-$(installed OLLAMA_QWEN4_KV_PIN)}"; q4kv_pin="${q4kv_pin:-system,user}"
 q4kv_pin_max="${QWEN4_KV_PIN_MAX:-$(installed OLLAMA_QWEN4_KV_PIN_MAX)}"; q4kv_pin_max="${q4kv_pin_max:-8192}"
 
-q4budget="${QWEN4_BUDGET_MB:-$(installed OLLAMA_QWEN4_EXPERT_BUDGET_MB)}"; q4budget="${q4budget:-3500}"
-q4tau="${QWEN4_TAU:-$(installed OLLAMA_QWEN4_EXPERT_TAU)}"; q4tau="${q4tau:-0.08}"
-q4boundary="${QWEN4_EXACT_BOUNDARY_LAYERS:-$(installed OLLAMA_QWEN4_EXACT_BOUNDARY_LAYERS)}"; q4boundary="${q4boundary:-2}"
+q4budget="${QWEN4_BUDGET_MB:-$(installed OLLAMA_QWEN4_EXPERT_BUDGET_MB)}"; q4budget="${q4budget:-3000}"
+q4tau="${QWEN4_TAU:-$(installed OLLAMA_QWEN4_EXPERT_TAU)}"; q4tau="${q4tau:-0.085}"
+q4boundary="${QWEN4_EXACT_BOUNDARY_LAYERS:-$(installed OLLAMA_QWEN4_EXACT_BOUNDARY_LAYERS)}"; q4boundary="${q4boundary:-1:1}"
 q4dry="${QWEN4_DRY-$(installed OLLAMA_QWEN4_DRY)}"; [[ "$q4dry" == off ]] && q4dry=""
 q4dflash="${QWEN4_DFLASH_DIR-$(installed OLLAMA_QWEN4_DFLASH_DIR)}"; [[ "$q4dflash" == off ]] && q4dflash=""
-q4cache="${QWEN4_MLX_CACHE_MB:-$(installed OLLAMA_QWEN4_MLX_CACHE_MB)}"; q4cache="${q4cache:-96}"
+q4cache="${QWEN4_MLX_CACHE_MB:-$(installed OLLAMA_QWEN4_MLX_CACHE_MB)}"; q4cache="${q4cache:-64}"
+q4pchunk="${QWEN4_PREFILL_CHUNK:-$(installed OLLAMA_QWEN4_PREFILL_CHUNK)}"; q4pchunk="${q4pchunk:-256}"; [[ "$q4pchunk" == off ]] && q4pchunk=""
 q4pf="${QWEN4_PREFETCH-$(installed OLLAMA_QWEN4_PREFETCH)}"; q4pf="${q4pf:-tau}"
 q4pfn="${QWEN4_PREFETCH_N:-$(installed OLLAMA_QWEN4_PREFETCH_N)}"; q4pfn="${q4pfn:-6}"
 q4evict="${QWEN4_EVICT:-$(installed OLLAMA_QWEN4_EVICT)}"; q4evict="${q4evict:-lfu:0.95}"
 q4readers="${QWEN4_READERS:-$(installed OLLAMA_QWEN4_EXPERT_READERS)}"; q4readers="${q4readers:-16}"
 q4chunk="${QWEN4_READ_CHUNK_KB:-$(installed OLLAMA_QWEN4_READ_CHUNK_KB)}"; q4chunk="${q4chunk:-256}"
-q4dtau="${QWEN4_DRAFT_TAU:-$(installed OLLAMA_QWEN4_DRAFT_TAU)}"; q4dtau="${q4dtau:-0.11}"
+q4dtau="${QWEN4_DRAFT_TAU:-$(installed OLLAMA_QWEN4_DRAFT_TAU)}"; q4dtau="${q4dtau:-0.125}"
 q4dstep="${QWEN4_DRAFT_TAU_STEP:-$(installed OLLAMA_QWEN4_DRAFT_TAU_STEP)}"; q4dstep="${q4dstep:-0.015}"
-q4drough="${QWEN4_DRAFT_ROUGH:-$(installed OLLAMA_QWEN4_DRAFT_ROUGH)}"; q4drough="${q4drough:-0.35}"
+q4drough="${QWEN4_DRAFT_ROUGH:-$(installed OLLAMA_QWEN4_DRAFT_ROUGH)}"; q4drough="${q4drough:-0.45}"
 q4maxdraft="${QWEN4_MAX_DRAFT:-$(installed OLLAMA_QWEN4_MAX_DRAFT)}"; q4maxdraft="${q4maxdraft:-6}"
 default_vocab="$HOME/models/Qwen4-35B-A3B-mtp-bf16/draft_vocab.json"
 q4vocab="${QWEN4_DRAFT_VOCAB-$(installed OLLAMA_QWEN4_DRAFT_VOCAB)}"
 if [[ -z "$q4vocab" && -f "$default_vocab" ]]; then q4vocab="$default_vocab"; fi
 [[ "$q4vocab" == off ]] && q4vocab=""
-default_mtp="$HOME/models/Qwen4-35B-A3B-mtp-1207/mtp-Q5_K.safetensors"
+q4vbits="${QWEN4_DRAFT_VOCAB_BITS:-$(installed OLLAMA_QWEN4_DRAFT_VOCAB_BITS)}"; q4vbits="${q4vbits:-4}"; [[ "$q4vbits" == off ]] && q4vbits=""
+default_mtp="$HOME/models/Qwen4-35B-A3B-mtp-1207/mtp-Q4_g64.safetensors"
+[[ ! -f "$default_mtp" ]] && default_mtp="$HOME/models/Qwen4-35B-A3B-mtp-1207/mtp-Q5_K.safetensors"
 q4mtp="${QWEN4_MTP_FILE-$(installed OLLAMA_QWEN4_MTP_FILE)}"
 if [[ -z "$q4mtp" && -f "$default_mtp" ]]; then q4mtp="$default_mtp"; fi
 [[ "$q4mtp" == off ]] && q4mtp=""
+default_mtp_exp="$repo/runs/qwen4/mtp_q5k_top160.json"
+q4mtpexp="${QWEN4_MTP_EXPERTS-$(installed OLLAMA_QWEN4_MTP_EXPERTS)}"
+if [[ -z "$q4mtpexp" && -f "$default_mtp_exp" ]]; then q4mtpexp="$default_mtp_exp"; fi
+[[ "$q4mtpexp" == off ]] && q4mtpexp=""
 q4lenient="${QWEN4_LENIENT:-$(installed OLLAMA_QWEN4_SPEC_LENIENT)}"; q4lenient="${q4lenient:-off}"
 q4slack="${QWEN4_SLACK:-$(installed OLLAMA_QWEN4_SPEC_SLACK)}"; [[ "$q4slack" == off ]] && q4slack=""
-q4klmu="${QWEN4_KL_MU:-$(installed OLLAMA_QWEN4_KL_MU)}"; q4klmu="${q4klmu:-0.55}"; [[ "$q4klmu" == off ]] && q4klmu=""
+q4klmu="${QWEN4_KL_MU:-$(installed OLLAMA_QWEN4_KL_MU)}"; q4klmu="${q4klmu:-0.40}"; [[ "$q4klmu" == off ]] && q4klmu=""
 q4kltarget="${QWEN4_KL_TARGET:-$(installed OLLAMA_QWEN4_KL_TARGET)}"; q4kltarget="${q4kltarget:-0.025}"; [[ "$q4kltarget" == off ]] && q4kltarget=""
 default_lora="$HOME/models/Qwen4-35B-A3B-pi-adapted-lora"
 default_unbound="$HOME/models/Qwen4-35B-A3B-Unbound-LoRA/14_v1_4_dpo.safetensors"
@@ -80,7 +87,7 @@ if [[ -z "$q4lora" ]]; then
 fi
 [[ "$q4lora" == off ]] && q4lora=""
 
-default_plan="$repo/runs/qwen4/slot_plan_3500.json"
+default_plan="$repo/runs/qwen4/slot_plan_3000.json"
 q4plan="${QWEN4_SLOT_PLAN-$(installed OLLAMA_QWEN4_SLOT_PLAN)}"
 if [[ -z "$q4plan" && -f "$default_plan" ]]; then
   q4plan="$default_plan"
@@ -106,8 +113,8 @@ fi
 launchctl bootout "gui/$UID/$label" 2>/dev/null || true
 mkdir -p "$dest/bin" "$dest/lib" "$dest/share" "$HOME/Library/Logs"
 
-# Copy slot plan file into ~/.local/ollama-qwen4/share/ so the LaunchAgent
-# never reads out of TCC-protected / iCloud-synced ~/Desktop.
+# Copy slot plan and MTP expert-filter files into ~/.local/ollama-qwen4/share/
+# so the LaunchAgent never reads out of TCC-protected / iCloud-synced ~/Desktop.
 if [[ -n "$q4plan" && -f "$q4plan" ]]; then
   plan_dest="$dest/share/$(basename "$q4plan")"
   if [[ "${q4plan:A}" != "${plan_dest:A}" ]]; then
@@ -115,6 +122,14 @@ if [[ -n "$q4plan" && -f "$q4plan" ]]; then
     mv "$plan_dest.new" "$plan_dest"
   fi
   q4plan="$plan_dest"
+fi
+if [[ -n "$q4mtpexp" && -f "$q4mtpexp" ]]; then
+  mtpexp_dest="$dest/share/$(basename "$q4mtpexp")"
+  if [[ "${q4mtpexp:A}" != "${mtpexp_dest:A}" ]]; then
+    cp "$q4mtpexp" "$mtpexp_dest.new"
+    mv "$mtpexp_dest.new" "$mtpexp_dest"
+  fi
+  q4mtpexp="$mtpexp_dest"
 fi
 
 rm -rf "$dest/lib/ollama.new"
@@ -193,9 +208,12 @@ cat > "$plist" <<PLIST
     <key>OLLAMA_QWEN4_SPEC_LENIENT</key><string>$q4lenient</string>
 $([[ -n "$q4dry" ]] && echo "    <key>OLLAMA_QWEN4_DRY</key><string>$q4dry</string>")
 $([[ -n "$q4dflash" ]] && echo "    <key>OLLAMA_QWEN4_DFLASH_DIR</key><string>$q4dflash</string>")
+$([[ -n "$q4pchunk" ]] && echo "    <key>OLLAMA_QWEN4_PREFILL_CHUNK</key><string>$q4pchunk</string>")
 $([[ -n "$q4pf" ]] && echo "    <key>OLLAMA_QWEN4_PREFETCH</key><string>$q4pf</string>")
 $([[ -n "$q4vocab" ]] && echo "    <key>OLLAMA_QWEN4_DRAFT_VOCAB</key><string>$q4vocab</string>")
+$([[ -n "$q4vbits" ]] && echo "    <key>OLLAMA_QWEN4_DRAFT_VOCAB_BITS</key><string>$q4vbits</string>")
 $([[ -n "$q4mtp" ]] && echo "    <key>OLLAMA_QWEN4_MTP_FILE</key><string>$q4mtp</string>")
+$([[ -n "$q4mtpexp" ]] && echo "    <key>OLLAMA_QWEN4_MTP_EXPERTS</key><string>$q4mtpexp</string>")
 $([[ -n "$q4slack" ]] && echo "    <key>OLLAMA_QWEN4_SPEC_SLACK</key><string>$q4slack</string>")
 $([[ -n "$q4klmu" ]] && echo "    <key>OLLAMA_QWEN4_KL_MU</key><string>$q4klmu</string>")
 $([[ -n "$q4kltarget" ]] && echo "    <key>OLLAMA_QWEN4_KL_TARGET</key><string>$q4kltarget</string>")

@@ -150,10 +150,22 @@ func (r *Runner) kktSpeculative(s *speculationSession, targetDist, draftDist sam
 		return nil, sampler.Distribution{}, nil, false
 	}
 
-	pIDsArr := targetDist.IDs.AsType(mlx.DTypeInt32)
-	pProbsArr := targetDist.Probs.AsType(mlx.DTypeFloat32)
-	qIDsArr := draftDist.IDs.AsType(mlx.DTypeInt32)
-	qProbsArr := draftDist.Probs.AsType(mlx.DTypeFloat32)
+	pIDsArr := targetDist.IDs
+	if pIDsArr.DType() != mlx.DTypeInt32 {
+		pIDsArr = pIDsArr.AsType(mlx.DTypeInt32)
+	}
+	pProbsArr := targetDist.Probs
+	if pProbsArr.DType() != mlx.DTypeFloat32 {
+		pProbsArr = pProbsArr.AsType(mlx.DTypeFloat32)
+	}
+	qIDsArr := draftDist.IDs
+	if qIDsArr.DType() != mlx.DTypeInt32 {
+		qIDsArr = qIDsArr.AsType(mlx.DTypeInt32)
+	}
+	qProbsArr := draftDist.Probs
+	if qProbsArr.DType() != mlx.DTypeFloat32 {
+		qProbsArr = qProbsArr.AsType(mlx.DTypeFloat32)
+	}
 	mlx.Eval(pIDsArr, pProbsArr, qIDsArr, qProbsArr)
 	pIDs, pProbs := pIDsArr.Ints(), pProbsArr.Floats()
 	qIDs, qProbs := qIDsArr.Ints(), qProbsArr.Floats()

@@ -127,11 +127,12 @@ func draftRowPolicyFrom(getenv func(string) string) (draftRowPolicy, error) {
 
 // verifyState is one verify forward's per-row bookkeeping.
 type verifyState struct {
-	pending   bool      // BeginVerify was called: the next forward is a verify forward
-	on        bool      // the running forward is a verify forward with the policy on
-	extra     []float64 // per row: extra dropped mass, summed over visits
-	visits    int       // visits of the running forward that applied the policy
-	secondary []bool    // optional: secondary tree branch rows (Tau forced to 1.0 -> 0 extra SSD reads)
+	pending          bool      // BeginVerify was called: the next forward is a verify forward
+	on               bool      // the running forward is a verify forward with the policy on
+	extra            []float64 // per row: extra dropped mass, summed over visits
+	visits           int       // visits of the running forward that applied the policy
+	pendingSecondary []bool    // staged by SetSecondaryTreeRows for the next verify forward
+	secondary        []bool    // active secondary tree branch rows (Tau forced to 1.0 -> 0 extra SSD reads)
 }
 
 // SetSecondaryTreeRows marks which rows of the next verify forward are secondary
@@ -140,8 +141,24 @@ type verifyState struct {
 // extra dropped mass through RoughRows().
 func (m *Model) SetSecondaryTreeRows(secondary []bool) {
 	if m.experts != nil {
-		m.experts.verify.secondary = append([]bool(nil), secondary...)
+		if len(secondary) == 0 {
+			m.experts.verify.pendingSecondary = nil
+		} else {
+			m.experts.verify.pendingSecondary = append([]bool(nil), secondary...)
+		}
 	}
+}
+
+// rowPolicy returns the effective draft-row policy for row in the active verify
+// forward. Secondary tree branch rows force Tau = 1.0 so they strictly incur
+// zero extra SSD reads while still tracking extra dropped mass for RoughRows().
+func (v *verifyState) rowPolicy(p draftRowPolicy, row int) draftRowPolicy {
+	if row > 0 && row < len(v.secondary) && v.secondary[row] {
+		p.Tau = 1.0
+		p.TauStep = 0
+		return p
+	}
+	return p.forRow(row)
 }
 
 // beginForward starts a forward of rows token rows per sequence.
@@ -151,9 +168,16 @@ func (v *verifyState) beginForward(policy draftRowPolicy, mode expertMode, seqs,
 	v.visits = 0
 	if v.on {
 		v.extra = make([]float64, rows)
+		if len(v.pendingSecondary) == rows {
+			v.secondary = v.pendingSecondary
+		} else {
+			v.secondary = nil
+		}
 	} else {
 		v.extra = nil
+		v.secondary = nil
 	}
+	v.pendingSecondary = nil
 }
 
 // rough reports, per row, whether the row's mean extra dropped mass per

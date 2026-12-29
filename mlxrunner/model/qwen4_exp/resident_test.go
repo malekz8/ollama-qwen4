@@ -86,4 +86,17 @@ func TestResidentBytesSkipsBanksAndEngram(t *testing.T) {
 	if want := int64(300+50_000+20) + 2000e6 + defaultMLXCacheMB<<20; !ok || got != want {
 		t.Fatalf("MTP_FILE=off: ResidentBytes = %d, %v; want %d", got, ok, want)
 	}
+
+	// OLLAMA_QWEN4_DFLASH_DIR skips manifest mtp.* and overrides OLLAMA_QWEN4_MTP_FILE,
+	// accounting for the DFlash checkpoint size instead of MTP.
+	dfDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dfDir, "model.safetensors"), make([]byte, 7_777), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(envMTPFile, mtpFile)
+	t.Setenv(envDFlashDir, dfDir)
+	got, ok = ResidentBytes(m)
+	if want := int64(300+7_777+20) + 2000e6 + defaultMLXCacheMB<<20; !ok || got != want {
+		t.Fatalf("DFLASH_DIR replacement: ResidentBytes = %d, %v; want %d", got, ok, want)
+	}
 }

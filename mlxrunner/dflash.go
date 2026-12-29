@@ -2,6 +2,10 @@ package mlxrunner
 
 import (
 	"fmt"
+	"math"
+	"os"
+	"strconv"
+	"strings"
 
 	"github.com/ollama/ollama/mlx"
 	"github.com/ollama/ollama/mlxrunner/batch"
@@ -15,6 +19,24 @@ const dflashPendingFlushTokens = 256
 
 // DFlash2's learned selector uses seven proposals per round.
 const dflash2Depth = 7
+
+// OLLAMA_QWEN4_DFLASH_CONF=<0..1> enables confidence-gated block truncation
+// for DFlash/DFlash2: tail draft tokens from the first position i >= 1 whose
+// draft probability falls below the threshold are trimmed before verification,
+// avoiding wasted SSD expert reads on low-confidence tails.
+const envDFlashConf = "OLLAMA_QWEN4_DFLASH_CONF"
+
+func dflashConfThreshold() float32 {
+	v := strings.TrimSpace(os.Getenv(envDFlashConf))
+	if v == "" || strings.EqualFold(v, "off") || v == "0" {
+		return 0
+	}
+	f, err := strconv.ParseFloat(v, 64)
+	if err != nil || math.IsNaN(f) || f <= 0 || f >= 1 {
+		return 0
+	}
+	return float32(f)
+}
 
 // dflashDrafter drafts with a block-diffusion draft model (DFlash): one
 // forward proposes a whole block. A context-cache entry depends only on its
@@ -30,7 +52,17 @@ func newDFlashDrafter(s *speculation, draft model.BlockDraft) *dflashDrafter {
 	return &dflashDrafter{spec: s, blockSize: blockSize, maskToken: maskToken}
 }
 
-func (d *dflashDrafter) draftLimit() int { return d.blockSize - 1 }
+func (d *dflashDrafter) draftLimit() int {
+	lim := d.blockSize - 1
+	if d.spec != nil {
+		if capper, ok := d.spec.draft.(interface{ DraftLimit() int }); ok {
+			if n := capper.DraftLimit(); n > 0 && n < lim {
+				lim = n
+			}
+		}
+	}
+	return lim
+}
 
 // open returns a session synced to the draft caches' restored offset.
 func (d *dflashDrafter) open(layout []any) draftSession {
@@ -206,27 +238,110 @@ func (d *dflashDraftSession) selectBlock(hidden, current *mlx.Array, rows, n int
 
 	// Row i predicts the token at its own position; the anchor row is unused.
 	hidden = hidden.Slice(mlx.Slice(), mlx.Slice(1, rows+1), mlx.Slice())
-	logits := spec.draft.Unembed(hidden)
+	var cand *draftCandidates
+
 	if selector, ok := spec.draft.(model.BlockSelector); ok {
-		if n < rows {
-			hidden = hidden.Slice(mlx.Slice(), mlx.Slice(0, n), mlx.Slice())
-			logits = logits.Slice(mlx.Slice(), mlx.Slice(0, n), mlx.Slice())
+		// Fast path: restricted draft vocabulary projection (e.g. 36.8K instead
+		// of 248.3K) projects only the n verified rows and runs TopK over the
+		// compact sub-vocabulary before mapping back to global token IDs.
+		if rd, ok := spec.draft.(interface {
+			UnembedRestricted(*mlx.Array) (*mlx.Array, *mlx.Array)
+			SelectRestricted(hidden, subLogits, vocabIDs, anchor *mlx.Array, choose func(ids, scores *mlx.Array) (tokens, probs *mlx.Array)) (tokens, ids, probs *mlx.Array)
+			BlockSelectorTopK() int
+		}); ok {
+			hPrefix := hidden
+			if n < rows {
+				hPrefix = hidden.Slice(mlx.Slice(), mlx.Slice(0, n), mlx.Slice())
+			}
+			if subLogits, vocabIDs := rd.UnembedRestricted(hPrefix); subLogits != nil && vocabIDs != nil && subLogits.Dim(-1) >= rd.BlockSelectorTopK() {
+				tokens, ids, probs := rd.SelectRestricted(hPrefix, subLogits, vocabIDs, current, func(ids, scores *mlx.Array) (*mlx.Array, *mlx.Array) {
+					tokens, dist := r.Sampler.SampleCandidates(spec.slotID, ids, scores)
+					return tokens, dist.Probs
+				})
+				if ids != nil {
+					ids = ids.Squeeze(0)
+				}
+				cand = &draftCandidates{tokens: tokens, dist: sample.Distribution{IDs: ids, Probs: probs.Squeeze(0)}}
+			}
 		}
-		tokens, ids, probs := selector.Select(hidden, logits, current, func(ids, scores *mlx.Array) (*mlx.Array, *mlx.Array) {
-			tokens, dist := r.Sampler.SampleCandidates(spec.slotID, ids, scores)
-			return tokens, dist.Probs
-		})
-		if ids != nil {
-			ids = ids.Squeeze(0)
+		if cand == nil {
+			logits := spec.draft.Unembed(hidden)
+			if n < rows {
+				hidden = hidden.Slice(mlx.Slice(), mlx.Slice(0, n), mlx.Slice())
+				logits = logits.Slice(mlx.Slice(), mlx.Slice(0, n), mlx.Slice())
+			}
+			tokens, ids, probs := selector.Select(hidden, logits, current, func(ids, scores *mlx.Array) (*mlx.Array, *mlx.Array) {
+				tokens, dist := r.Sampler.SampleCandidates(spec.slotID, ids, scores)
+				return tokens, dist.Probs
+			})
+			if ids != nil {
+				ids = ids.Squeeze(0)
+			}
+			cand = &draftCandidates{tokens: tokens, dist: sample.Distribution{IDs: ids, Probs: probs.Squeeze(0)}}
 		}
-		return &draftCandidates{tokens: tokens, dist: sample.Distribution{IDs: ids, Probs: probs.Squeeze(0)}}
+		return truncateDFlashByConfidence(cand, dflashConfThreshold())
 	}
+
 	// Independent DFlash rows see the committed history, without the other
 	// rows of the block contributing to penalties.
-	dist := r.Sampler.Distribution(spec.slotID, logits, nil)
+	var dist sample.Distribution
+	if rd, ok := spec.draft.(interface {
+		UnembedRestricted(*mlx.Array) (*mlx.Array, *mlx.Array)
+	}); ok && r.Sampler.CanUseRestrictedVocab(spec.slotID) {
+		hPrefix := hidden
+		if n < rows {
+			hPrefix = hidden.Slice(mlx.Slice(), mlx.Slice(0, n), mlx.Slice())
+		}
+		if subLogits, vocabIDs := rd.UnembedRestricted(hPrefix); subLogits != nil && vocabIDs != nil {
+			dist = r.Sampler.Distribution(spec.slotID, subLogits, nil)
+			if dist.IDs != nil {
+				dist.IDs = vocabIDs.TakeAxis(mlx.Flatten(dist.IDs), 0).Reshape(dist.IDs.Dims()...)
+			} else {
+				dist = sample.Distribution{}
+			}
+		}
+	}
+	if dist.Probs == nil {
+		logits := spec.draft.Unembed(hidden)
+		if n < rows {
+			logits = logits.Slice(mlx.Slice(), mlx.Slice(0, n), mlx.Slice())
+		}
+		dist = r.Sampler.Distribution(spec.slotID, logits, nil)
+	}
 	tokens := r.Sampler.SampleDistribution(spec.slotID, dist)
-	return &draftCandidates{
+	cand = &draftCandidates{
 		tokens: tokens.ExpandDims(0),
 		dist:   dist,
+	}
+	return truncateDFlashByConfidence(cand, dflashConfThreshold())
+}
+
+// truncateDFlashByConfidence drops low-confidence tail draft tokens (from the
+// first index >= 1 with draft probability < threshold), keeping at least 1
+// token so verification still makes progress and feeds the depth controller.
+func truncateDFlashByConfidence(cand *draftCandidates, threshold float32) *draftCandidates {
+	if cand == nil || threshold <= 0 || cand.tokens == nil {
+		return cand
+	}
+	n := cand.tokens.Dim(1)
+	if n <= 1 {
+		return cand
+	}
+	probsArr := cand.dist.Prob(cand.tokens).AsType(mlx.DTypeFloat32)
+	mlx.Eval(probsArr)
+	probs := probsArr.Floats()
+	keep := n
+	for i := 1; i < len(probs) && i < n; i++ {
+		if probs[i] < threshold {
+			keep = i
+			break
+		}
+	}
+	if keep >= n {
+		return cand
+	}
+	return &draftCandidates{
+		tokens: cand.tokens.Slice(mlx.Slice(), mlx.Slice(0, keep)),
+		dist:   cand.dist.SliceRows(0, keep),
 	}
 }

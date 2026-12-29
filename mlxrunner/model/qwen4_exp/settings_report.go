@@ -97,7 +97,7 @@ func Settings() []api.InklingSetting {
 
 	notThreshold := unless("expert mode is "+cfg.Mode.String(), cfg.Mode != expertModeThreshold)
 	expert(ex, envExpertTau, fmtFloat(cfg.Tau), fmtFloat(def.Tau), "read a missing expert at or above this routing weight (lower: more exact, slower)").Unused = notThreshold
-	expert(ex, envExactBoundaryLayers, strconv.Itoa(cfg.ExactBoundaryLayers), strconv.Itoa(def.ExactBoundaryLayers), "protect the first N and last N layers with exact top-8 routing (0 disables)").Unused = notThreshold
+	expert(ex, envExactBoundaryLayers, formatExactBoundaryLayers(cfg.ExactBoundaryLayers, cfg.ExactBoundaryTail), formatExactBoundaryLayers(def.ExactBoundaryLayers, def.ExactBoundaryTail), "protect boundary layers with exact top-8 routing: N (first & last N) or first:last (0/off disables)").Unused = notThreshold
 	expert(ex, envThresholdRenorm, onOff(cfg.Renorm), onOff(def.Renorm), "on rescales the kept weights of a token with dropped experts").Unused = notThreshold
 	expert(ex, envSkipDropped, onOff(cfg.SkipDropped), onOff(def.SkipDropped), "leave dropped routes out of a decode visit's gathers (same result)").Unused = notThreshold
 	expert(ex, envExpertReaders, strconv.Itoa(cfg.Readers), strconv.Itoa(def.Readers), "threads reading experts from the SSD").Unused = noCache
@@ -119,6 +119,7 @@ func Settings() []api.InklingSetting {
 	pfOff := firstNonEmpty(noDirect, unless("prefetch is off", cfg.Prefetch.Predictor == prefetchOff))
 	expert(pf, envPrefetch, cfg.Prefetch.Predictor.String(), def.Prefetch.Predictor.String(), "preload the next layer's experts: off, router or tau (per-row, threshold-aware)").Unused = noDirect
 	expert(pf, envPrefetchN, strconv.Itoa(cfg.Prefetch.N), strconv.Itoa(def.Prefetch.N), "experts preloaded per row and layer").Unused = pfOff
+	expert(pf, envPrefetchMargin, fmtFloat(cfg.Prefetch.Margin), fmtFloat(def.Prefetch.Margin), "multiplier on prefetch tau threshold (>1.0 trims borderline prefetches to cut wasted SSD reads)").Unused = firstNonEmpty(pfOff, unless("predictor is router", cfg.Prefetch.Predictor != prefetchTau))
 
 	// --- speculation ----------------------------------------------------------
 	draftTau, draftStep, draftRough, draftShare := "off", "off", fmtFloat(defaultDraftRough), "off"
@@ -217,8 +218,36 @@ func Settings() []api.InklingSetting {
 			}
 		}
 	}
+	dfConfVal := "off"
+	if v := raw("OLLAMA_QWEN4_DFLASH_CONF"); v != "" && !strings.EqualFold(v, "off") && v != "0" {
+		if f, err := strconv.ParseFloat(v, 64); err == nil && f > 0 && f < 1 {
+			dfConfVal = fmtFloat(f)
+		}
+	}
+	dfConfItem := add(spec, "OLLAMA_QWEN4_DFLASH_CONF", dfConfVal, "off", "optional DFlash/DFlash2 confidence-gated block truncation threshold in (0, 1) (off/0 disables)")
+	if dfDir == "" {
+		dfConfItem.Unused = "external DFlash drafter is off"
+	}
 	idFile(envMTPExperts, "JSON {\"ids\": [...]}: the MTP head keeps only these experts")
-	idFile(envDraftVocab, "JSON {\"ids\": [...]}: the MTP drafter proposes only these tokens")
+	idFile(envDraftVocab, "JSON {\"ids\": [...]}: the MTP/DFlash drafter proposes only these tokens")
+	draftVocabOff := ""
+	if path(envDraftVocab) == "off" {
+		draftVocabOff = "draft vocab restriction is off"
+	}
+	dvLimVal := "off"
+	if v := raw(envDraftVocabLimit); v != "" && !strings.EqualFold(v, "off") && v != "0" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			dvLimVal = strconv.Itoa(n)
+		}
+	}
+	add(spec, envDraftVocabLimit, dvLimVal, "off", "optional cap on restricted draft vocabulary size (off: use all ids in file)").Unused = draftVocabOff
+	dvBitsVal := "off"
+	if v := raw(envDraftVocabBits); v != "" && !strings.EqualFold(v, "off") && v != "0" {
+		if b, err := strconv.Atoi(v); err == nil && (b == 4 || b == 8) {
+			dvBitsVal = strconv.Itoa(b)
+		}
+	}
+	add(spec, envDraftVocabBits, dvBitsVal, "off", "optional drafter-only lm_head bit width (4 or 8; off keeps target lm_head bits)").Unused = draftVocabOff
 
 	// --- kv cache -------------------------------------------------------------
 	const kv = "qwen4 kv cache"
